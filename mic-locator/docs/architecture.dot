@@ -1,0 +1,87 @@
+// ============================================================================
+//  Архитектура кода GCC-PHAT (micarray_sim)
+//
+//  Принцип: только те средства, которые dot поддерживает штатно.
+//  Никаких rank=same / ratio / constraint=false / lhead-ltail / newrank —
+//  это были обходы, из-за них граф и получился сложным.
+//
+//  Смотреть:  dot -Tsvg docs/architecture.dot -o docs/architecture.svg
+//  Проверить:  dot -Tjson docs/architecture.dot > nul     (ошибки синтаксиса)
+//
+//  ВНИМАНИЕ: файл должен быть в UTF-8 БЕЗ BOM — dot падает на BOM.
+// ============================================================================
+digraph architecture {
+    rankdir=LR;
+    bgcolor="white";
+    fontname="Segoe UI";
+    fontsize=15;
+    labelloc="t";
+    label="Архитектура кода GCC-PHAT (micarray_sim)";
+
+    node [shape=box, style="rounded,filled", fontname="Segoe UI", fontsize=10,
+          color="#8a93a5", fillcolor="#f7f9fc", penwidth=1.2];
+    edge [fontname="Segoe UI", fontsize=9, color="#3b6fd4", penwidth=1.3,
+          arrowsize=0.7];
+
+    // ------------------------------------------------------------- 1. core.py
+    subgraph cluster_core {
+        label="core.py — геометрия и эталон";
+        color="#3b6fd4"; style="rounded"; fontsize=11; fillcolor="#eef3fb";
+
+        geom  [label="mic_positions(L)\ndistances(sx,sy,L)\narrival_times(d,c)"];
+        ref   [label="pair_delays(τ)\nτ_ij = τ_i − τ_j",
+               fillcolor="#d6e4ff", color="#3b6fd4"];
+        limit [label="max_pair_lag(…)\n|k_ij| ≤ f_s·d_ij/c",
+               fillcolor="#d6e4ff", color="#3b6fd4"];
+        mkchn [label="shift_signal(x,τ,f_s)\nдробная задержка"];
+        rdwav [label="load_wav(path)"];
+    }
+
+    // -------------------------------------------------------------- 2. gcc.py
+    subgraph cluster_gcc {
+        label="gcc.py — ядро GCC-PHAT";
+        color="#7a4fd4"; style="rounded"; fontsize=11; fillcolor="#f3eefb";
+
+        frame [label="обрезка кадра\n4 канала по одним границам"];
+        fft2  [label="fft(x_i), fft(x_j)\nnfft ≥ 2n−1"];
+        cross [label="G = X_i · conj(X_j)\nкросс-спектр",
+               fillcolor="#d6e4ff", color="#3b6fd4"];
+        phatn [label="W = G / (|G| + ε)\nPHAT",
+               fillcolor="#ffd9d9", color="#d1544b"];
+        corr  [label="corr = ifft(W)\n+ переиндексация лагов"];
+        pick  [label="find_peak(…)\nмаксимум в |k| ≤ k_ij",
+               fillcolor="#ffe6c2", color="#e08a2b"];
+        fine  [label="parabolic_refine(…)\nτ_ij найдено",
+               fillcolor="#ffe6c2", color="#e08a2b"];
+    }
+
+    // -------------------------------------------------------------- 3. app.py
+    subgraph cluster_app {
+        label="app.py — GUI (PySide6)";
+        color="#d1544b"; style="rounded"; fontsize=11; fillcolor="#fdeceb";
+
+        ui      [label="ползунки и поля\nn, сдвиг, sx, sy, L, c"];
+        refresh [label="refresh()\nпересчёт",
+                 fillcolor="#fbd0d0", color="#d1544b"];
+        table   [label="_update_table()\n6 задержек и истина"];
+        vtab    [label="visualize.py\nmake_canvas / make_gcc_canvas",
+                 fillcolor="#eafaf0", color="#2f9e5a"];
+    }
+
+    // ------------------------------------------------------------- потоки
+    rdwav -> mkchn      [label="samples"];
+    geom  -> mkchn      [label="τ_i"];
+    mkchn -> frame;
+    frame -> fft2       [label="x_i, x_j"];
+    fft2  -> cross -> phatn -> corr -> pick -> fine;
+
+    geom  -> ref;
+    ref   -> pick       [label="τ_ij — эталон", style=dashed, color="#8a93a5"];
+    limit -> pick       [label="предел лага", style=dashed, color="#e08a2b"];
+
+    ui      -> refresh  [label="значения"];
+    refresh -> frame    [label="n, сдвиг, samples", color="#e07b39"];
+    refresh -> vtab;
+    fine    -> table    [label="6 пар", color="#2f9e5a"];
+    fine    -> vtab     [label="водопад и графики", color="#2f9e5a"];
+}
