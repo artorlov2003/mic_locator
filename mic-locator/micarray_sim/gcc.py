@@ -29,8 +29,72 @@ import sys
 import numpy as np
 
 from . import core
+from . import noise as noise_mod
 
 EPS = 1e-12  # регуляризатор знаменателя PHAT (п. 5 плана)
+
+
+# ------------------------------------------- построение каналов (с шумом)
+def _signal_only(samples: np.ndarray) -> np.ndarray:
+    """Только ненулевой участок записи, форма (1, k) — для оценки мощности.
+
+    Нужно потому, что каналы после shift_signal дополняются тишиной до
+    max_tau, а на дальней зоне max_tau огромно: при R = 20 км это 58 с, то
+    есть 1.32 млн отсчётов против 31 тыс. полезных. Мощность, посчитанная
+    по всей такой записи, — это мощность тишины, и шум, нормированный по
+    ней, выходил бы на порядок слабее заданного SNR.
+
+    Берём ИСХОДНУЮ запись, а не канал: канал сдвинут вперёд на τ, поэтому
+    те же индексы указывали бы на ведущую тишину, а не на сигнал. Сдвиг
+    мощность не меняет, так что по samples она считается верно.
+    """
+    x = np.asarray(samples, dtype=float).ravel()
+    nz = np.flatnonzero(x != 0.0)
+    if nz.size:
+        x = x[int(nz[0]):int(nz[-1]) + 1]
+    return x.reshape(1, -1)
+
+
+def build_channels(samples: np.ndarray, sr: int, taus: np.ndarray,
+                   noise_kind: str = "none", snr_db: float = 20.0,
+                   noise_seed: int = 0) -> tuple[list, dict]:
+    """Задержать сигнал по всем каналам и добавить независимый шум каждому.
+
+    Единая точка сборки каналов: и одиночный кадр (analyze_frame), и
+    многокадровый анализ (analyze_multiframe), и отладочная печать в CLI
+    строят каналы одинаково. Раньше это был список-генератор в трёх местах,
+    и добавление шума пришлось бы дублировать.
+
+    Шум накладывается ПОСЛЕ задержки: он собственный шум микрофона и
+    предусилителя, а не свойство источника. Если наложить шум до
+    shift_signal, он задержится вместе с сигналом и останется общим для
+    всех каналов — тогда он почти не влияет на TDOA, и SNR в отчёте
+    выглядел бы плохим при идеальной оценке.
+
+    Шум добавляется на ВСЮ длину канала (микрофон шумит и в тишине), но
+    масштаб σ берётся по мощности полезного участка — см. _signal_only.
+
+    Возвращает (список каналов, сводка по шуму). При kind="none" сводка
+    содержит snr_db = inf и enabled = False.
+    """
+    taus = np.asarray(taus, dtype=float)
+    max_tau = float(np.max(taus)) if taus.size else 0.0
+    chans = [core.shift_signal(samples, float(t), sr, max_tau) for t in taus]
+
+    if noise_kind == "none" or not chans:
+        info = noise_mod.add_noise(np.zeros((0, 0)), sr, "none", snr_db,
+                                   noise_seed)[1]
+        return chans, info
+
+    arr = np.vstack(chans)
+    # Мощность сигнала берём из ИСХОДНОЙ записи, а не из канала: канал
+    # сдвинут на τ (при R = 20 км это 1.29 млн отсчётов вперёд), поэтому
+    # те же индексы попадают не на сигнал, а на ведущую тишину. Сдвиг не
+    # меняет мощности, так что оценка по samples корректна.
+    arr, info = noise_mod.add_noise(arr, sr, noise_kind, snr_db, seed=noise_seed,
+                                    ref=_signal_only(samples))
+    return [arr[i] for i in range(arr.shape[0])], info
+
 
 
 # --------------------------------------------------------------- 3. Фурье
@@ -48,11 +112,16 @@ def nfft_for(n: int) -> int:
     """Длина преобразования не меньше 2n−1 — иначе корреляция циклическая.
 
     2n−1 для линейной корреляции двух последовательностей длины n.
-    Дополнительно округляем вверх до чётного, чтобы число частотных
-    отсчётов было целым и переиндексация лагов была однозначной.
+    Результат округляется вверх до степени двойки: это даёт и чётность
+    (число частотных отсчётов целое, переиндексация лагов однозначна),
+    и работу radix-2 FFT. Для n = 4096 получается то же 8192, что и
+    раньше, поэтому результаты раздела 6 не меняются; для «неудобных» n
+    вроде 1000 прежний вариант давал 2000 и заметно замедлял обработку.
     """
     need = 2 * int(n) - 1
-    return need + (need % 2)
+    if need < 1:
+        need = 1
+    return 1 << (int(need) - 1).bit_length()
 
 
 # --------------------------------------------------- 4, 5. Кросс-спектр, PHAT
@@ -111,24 +180,30 @@ def find_peak(lags: np.ndarray, values: np.ndarray, max_lag: int) -> tuple[int, 
 
 
 # ------------------------------------------------ 9. Уточнение по трём точкам
-def parabolic_refine(lags: np.ndarray, values: np.ndarray, k: int) -> float:
+def parabolic_refine(lags: np.ndarray, values: np.ndarray, k: int,
+                     want_curv: bool = False):
     """Дробный лаг по трём точкам вокруг максимума (парабола через y−1, y0, y+1).
 
     Возвращает уточнённый лаг. Если максимум на самом краю массива или
     знаменатель вырожден, возвращает целочисленный лаг без уточнения.
+
+    want_curv=True возвращает пару (лаг, кривизна). Кривизна — это знаменатель
+    параболы y₋ − 2y₀ + y₊; она обратно пропорциональна квадрату ширины пика
+    и нужна для оценки угловой неопределённости.
     """
     values = np.real(values)
     i = int(np.flatnonzero(lags == k)[0])
     if i <= 0 or i >= values.size - 1:
-        return float(k)
+        return (float(k), 0.0) if want_curv else float(k)
     y0, y1, y2 = values[i - 1], values[i], values[i + 1]
     denom = y0 - 2.0 * y1 + y2
     if abs(denom) < 1e-15:
-        return float(k)
+        return (float(k), 0.0) if want_curv else float(k)
     delta = 0.5 * (y0 - y2) / denom
     # параболическое уточнение не должно уводить дальше половины отсчёта
     delta = float(np.clip(delta, -0.5, 0.5))
-    return float(k) + delta
+    lag_fine = float(k) + delta
+    return (lag_fine, float(denom)) if want_curv else lag_fine
 
 
 # ---------------------------------------------------- одиночная пара
@@ -154,7 +229,15 @@ def estimate_pair(xi: np.ndarray, xj: np.ndarray, sr: int, max_lag: int,
     corr = ifft(W)
     lags, values = reindex_lags(corr)
     lag, peak = find_peak(lags, values, max_lag)
-    lag_fine = parabolic_refine(lags, values, lag)
+    lag_fine, curv = parabolic_refine(lags, values, lag, want_curv=True)
+
+    # Выраженность пика: во сколько раз он выше среднего уровня в пределах
+    # физического диапазона. Без этой величины нельзя ни взвешивать пары,
+    # ни оценивать ширину сектора по углу (solve.py).
+    in_range = np.abs(lags) <= int(max_lag)
+    reals = np.real(values)
+    ref = float(np.mean(np.abs(reals[in_range]))) if np.any(in_range) else 0.0
+    mu = float(peak / ref) if ref > 0 else 0.0
 
     out = {
         "lag": lag,                          # целочисленный лаг, отсчёты
@@ -162,8 +245,10 @@ def estimate_pair(xi: np.ndarray, xj: np.ndarray, sr: int, max_lag: int,
         "tau": lag / sr,                     # целочисленная оценка, с
         "tau_fine": lag_fine / sr,           # уточнённая оценка, с
         "peak": peak,                        # значение корреляции в максимуме
+        "mu": mu,                            # выраженность пика (peak / средний уровень)
+        "curv": curv,                        # кривизна d2C/dlag2 в максимуме
         "lags": lags,
-        "values": np.real(values),
+        "values": reals,
         "max_lag": int(max_lag),
     }
     if keep_steps:
@@ -178,10 +263,211 @@ def estimate_pair(xi: np.ndarray, xj: np.ndarray, sr: int, max_lag: int,
     return out
 
 
+# ================================================ многокадровая когерентность
+def coherence(xi_frames: np.ndarray, xj_frames: np.ndarray,
+              nfft: int) -> np.ndarray:
+    """Нормированная квадратичная когерентность по формуле (3.17).
+
+        gamma^2(f) = |S_ij(f)|^2 / (S_ii(f) * S_jj(f)),   S_ij = E[X_i conj(X_j)]
+
+    Математическое ожидание заменяется усреднением по кадрам (Уэлч, [16]).
+    Величина лежит в [0, 1] и показывает, насколько устойчиво связаны каналы
+    на данной частоте. Ключевое свойство: она НЕ зависит от общего уровня
+    сигнала, поэтому тихий, но когерентный источник даёт высокое значение.
+
+    Диагональ (f = 0 и Найквист) не используется: там нормировка вырождена.
+    """
+    xi_frames = np.atleast_2d(np.asarray(xi_frames, dtype=float))
+    xj_frames = np.atleast_2d(np.asarray(xj_frames, dtype=float))
+
+    Xi = np.fft.fft(xi_frames, n=nfft, axis=1)
+    Xj = np.fft.fft(xj_frames, n=nfft, axis=1)
+
+    Sij = np.mean(Xi * np.conj(Xj), axis=0)
+    Sii = np.mean(np.abs(Xi) ** 2, axis=0)
+    Sjj = np.mean(np.abs(Xj) ** 2, axis=0)
+
+    denom = Sii * Sjj
+    with np.errstate(invalid="ignore", divide="ignore"):
+        gamma2 = np.where(denom > 0, np.abs(Sij) ** 2 / denom, 0.0)
+
+    # Когерентность по определению не превышает единицы; численный шум убираем.
+    gamma2 = np.clip(gamma2, 0.0, 1.0)
+    return gamma2
+
+
+def windows_for(samples: np.ndarray, n: int, n_frames: int,
+                hop: int | None = None) -> np.ndarray:
+    """Нарезать n_frames окон длины n с шагом hop (по умолчанию n//2).
+
+    Требование п. 3.3 теории: одинаковые индексные границы для всех каналов —
+    выполняется само собой, потому что режем одну и ту же запись.
+    Возвращает массив (n_frames, n). Если данных меньше, чем нужно, окон
+    будет меньше — вызывающий код обязан это учесть.
+    """
+    samples = np.asarray(samples, dtype=float)
+    n = int(n)
+    if hop is None:
+        hop = max(1, n // 2)
+    hop = max(1, int(hop))
+    out = []
+    for q in range(int(n_frames)):
+        s = q * hop
+        if s + n > samples.size:
+            break
+        out.append(samples[s:s + n])
+    if not out:
+        return np.zeros((0, n), dtype=float)
+    return np.vstack(out)
+
+
+def coherence_band(gamma2: np.ndarray, freqs: np.ndarray, sr: int,
+                   f_lo: float = 100.0, f_hi: float | None = None,
+                   threshold: float = 0.5) -> dict:
+    """Сводка когерентности по полосе: средняя, медиана, доля выше порога.
+
+    Диапазон ниже 100 Гц исключается по умолчанию: там сказываются дрейф,
+    постоянная составляющая и оконная утечка, а не распространение волны.
+    """
+    nfft = gamma2.size
+    half = nfft // 2
+    f = np.abs(freqs[:half])
+    g = gamma2[:half]
+    if f_hi is None:
+        f_hi = sr / 2.0 * 0.95
+    m = (f >= f_lo) & (f <= f_hi)
+    if not np.any(m):
+        return {"mean": 0.0, "median": 0.0, "frac_above": 0.0,
+                "band_lo": float(f_lo), "band_hi": float(f_hi),
+                "freqs": f, "gamma2": g, "mask": m}
+    gg = g[m]
+    return {
+        "mean": float(np.mean(gg)),
+        "median": float(np.median(gg)),
+        "frac_above": float(np.mean(gg >= threshold)),
+        "band_lo": float(f_lo),
+        "band_hi": float(f_hi),
+        "freqs": f,
+        "gamma2": g,
+        "mask": m,
+    }
+
+
+# ================================================ многокадровый анализ
+def analyze_multiframe(samples: np.ndarray, sr: int, sx: float, sy: float,
+                       L: float, c: float, n: int, n_frames: int = 5,
+                       hop: int | None = None, eps: float = EPS,
+                       start_offset: int = 0, noise_kind: str = "none",
+                       snr_db: float = 20.0, noise_seed: int = 0) -> dict:
+    """Анализ по нескольким перекрывающимся кадрам.
+
+    Зачем это нужно. Одиночный кадр не позволяет оценить, насколько
+    устойчива оценка: не с чем сравнить. Несколько кадров дают сразу две
+    независимые характеристики качества, обе без знания истины:
+
+      1) когерентность по формуле (3.17) — насколько согласованы каналы
+         на каждой частоте. Не зависит от громкости, различает тон и шум.
+      2) разброс парных задержек между кадрами — прямая статистика
+         повторяемости результата.
+
+    n_frames — ЧИСЛО КАДРОВ (параметр, а не константа): это главный рычаг
+    компромисса «устойчивость против локальности во времени» из п. 3.3.
+    hop — шаг между кадрами в отсчётах, по умолчанию n//2 (перекрытие 50 %).
+
+    noise_kind / snr_db / noise_seed — аддитивный шум на микрофонах
+    (модуль noise). "none" выключает его; seed фиксирует реализацию, чтобы
+    сравнение параметров шло на одном и том же шуме.
+    """
+    pos = core.mic_positions(L)
+    m = pos.shape[0]
+    taus = core.arrival_times(core.distances(sx, sy, L), c)
+    max_tau = float(taus.max())
+    channels, noise_info = build_channels(samples, sr, taus, noise_kind, snr_db,
+                                          noise_seed)
+
+    true_pairs = core.pair_delays(taus)
+    max_lags = np.array([core.max_pair_lag(pos, i, j, c, sr)
+                         for i, j in core.pairs(m)])
+
+    start0 = max(0, int(np.floor(taus.min() * sr)))
+    total = min(len(ch) for ch in channels)
+    start = min(max(start0 + int(start_offset), 0), max(0, total - 1))
+
+    # Нарезаем окна по каждому каналу. hop по умолчанию n//2.
+    if hop is None:
+        hop = max(1, int(n) // 2)
+    frames_per_ch = []
+    for ch in channels:
+        seg = ch[start:]
+        frames_per_ch.append(windows_for(seg, n, n_frames, hop=hop))
+
+    n_win = min(f.shape[0] for f in frames_per_ch)
+    if n_win == 0:
+        return {"ok": False, "reason": "не хватает данных на один кадр",
+                "n_frames_used": 0}
+
+    nfft = nfft_for(int(n))
+
+    # --- 1. Когерентность по всем парам ---
+    pair_list = core.pairs(m)
+    coh = {}
+    for (i, j), ml in zip(pair_list, max_lags):
+        g2 = coherence(frames_per_ch[i][:n_win], frames_per_ch[j][:n_win], nfft)
+        freqs = np.fft.fftfreq(nfft, d=1.0 / sr)
+        coh[(i, j)] = coherence_band(g2, freqs, sr)
+
+    # --- 2. Парные задержки по каждому кадру ---
+    lags_per_frame = {p: [] for p in pair_list}
+    for q in range(n_win):
+        for (i, j), ml in zip(pair_list, max_lags):
+            est = estimate_pair(frames_per_ch[i][q], frames_per_ch[j][q],
+                                sr, int(ml), nfft=nfft, eps=eps)
+            lags_per_frame[(i, j)].append(est["lag_fine"])
+
+    # --- 3. Сводка по парам: медиана и разброс ---
+    pair_stats = []
+    for idx, (i, j) in enumerate(pair_list):
+        vals = np.asarray(lags_per_frame[(i, j)], dtype=float)
+        med = float(np.median(vals))
+        spread = float(np.std(vals))
+        cb = coh[(i, j)]
+        # Когерентностно-взвешенный лаг: сдвиг медианы к более надёжным кадрам
+        # здесь не делаем — оставляем простую медиану, она устойчивее.
+        pair_stats.append({
+            "pair": (i, j),
+            "label": f"{core.mic_labels()[i]}-{core.mic_labels()[j]}",
+            "lag_median": med,
+            "lag_spread": spread,
+            "lag_true": float(true_pairs[idx] * sr),
+            "max_lag": int(max_lags[idx]),
+            "coherence_mean": cb["mean"],
+            "coherence_frac": cb["frac_above"],
+            "per_frame": vals,
+        })
+
+    return {
+        "ok": True,
+        "n_frames_used": int(n_win),
+        "n_frames_requested": int(n_frames),
+        "hop": int(hop),
+        "n": int(n),
+        "nfft": int(nfft),
+        "start": int(start),
+        "sr": int(sr),
+        "pos": pos,
+        "taus": taus,
+        "pair_stats": pair_stats,
+        "coherence": coh,
+        "frames_per_ch": frames_per_ch,
+        "noise": noise_info,
+    }
+
+
 # ============================================================ ЭТАП A: анализ
 def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
                   L: float, c: float, n: int, eps: float = EPS,
-                  start_offset: int = 0) -> dict:
+                  start_offset: int = 0, noise_kind: str = "none",
+                  snr_db: float = 20.0, noise_seed: int = 0) -> dict:
     """Полный анализ одного фрагмента: эталон, 6 пар, проверки.
 
     samples — моно-сигнал-источник (то, что подаётся в shift_signal).
@@ -191,6 +477,8 @@ def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
               По умолчанию 0: окно начинается с прихода волны на самый
               ближний микрофон (start = floor(min τ · sr)). Положительное
               значение сдвигает окно позже, отрицательное — раньше.
+    noise_kind / snr_db / noise_seed — аддитивный шум на микрофонах:
+              независимый процесс в каждом канале (см. noise.py).
     """
     pos = core.mic_positions(L)
     dists = core.distances(sx, sy, L)
@@ -198,8 +486,8 @@ def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
 
     # Честное общее время: сигнал добивается тишиной справа на max(τ), как в
     # app.refresh(), поэтому каналы выровнены по моменту излучения.
-    max_tau = float(taus.max())
-    channels = [core.shift_signal(samples, float(t), sr, max_tau) for t in taus]
+    channels, noise_info = build_channels(samples, sr, taus, noise_kind, snr_db,
+                                          noise_seed)
 
     # 2. Эталон
     true_pairs = core.pair_delays(taus)                 # с, τ_i − τ_j
@@ -248,8 +536,9 @@ def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
         "sr": sr, "n": n_eff, "nfft": nfft, "start": start,
         "start0": start0, "start_offset": int(start_offset), "total": total,
         "taus": taus, "dists": dists, "pos": pos,
-        "max_tau": max_tau, "pairs": results,
+        "max_tau": float(taus.max()), "pairs": results,
         "frame": frame,
+        "noise": noise_info,
         "spec_freqs": spec_f, "spec_times": spec_t, "spec_db": spec_db,
     }
 
@@ -386,8 +675,7 @@ def main(argv: list[str] | None = None) -> int:
     print("\nПроверки:")
 
     # антисимметрия — пересчитываем кадры так же, как в analyze_frame
-    max_tau = float(taus.max())
-    channels = [core.shift_signal(samples, float(t), sr, max_tau) for t in taus]
+    channels, _ = build_channels(samples, sr, taus)
     start = res["start"]
     frame = [np.asarray(ch[start:start + res["n"]], dtype=float) for ch in channels]
     flip = _run_sign_flip(frame, res["pairs"], sr)

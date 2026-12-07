@@ -1,0 +1,16 @@
+# Зависимости проекта micarray_sim (симулятор локализации звука
+# решёткой микрофонов, GCC-PHAT).
+#
+# Установка:
+#   py -3 -m venv .venv
+#   .venv\Scripts\python.exe -m pip install -r requirements.txt
+#
+# Версии зафиксированы по рабочему окружению (Python 3.14, Windows).
+# scipy используется для чтения WAV (scipy.io.wavfile); при его отсутствии
+# core.load_wav переходит на стандартный модуль wave, поэтому scipy
+# формально не обязателен — но с ним читаются любые WAV, включая 24/32-бит.
+
+numpy==2.5.4
+scipy==1.18.1
+matplotlib==3.11.2
+PySide6==6.12.0

@@ -14,79 +14,137 @@ import sys
 
 import numpy as np
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt, Signal, QLocale
+from PySide6.QtGui import QFont, QDoubleValidator
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QSlider, QDoubleSpinBox, QPushButton, QLineEdit, QFileDialog,
+    QLabel, QSlider, QPushButton, QLineEdit, QFileDialog,
     QGroupBox, QFrame, QSplitter, QComboBox, QTabWidget, QScrollArea,
+    QSizePolicy,
 )
 
-from . import core, gcc, visualize
+from . import core, gcc, solve, visualize, noise
 
 DEFAULT_C = core.SPEED_OF_SOUND
 DEFAULT_L = 2.0
 DEFAULT_SX = -2.0
 DEFAULT_SY = 1.5
 DEFAULT_N = 4096
-SX_RANGE = 10.0
+DEFAULT_FRAMES = 5
 TEST_DUR = 0.5
 TEST_SR = 44100
 
+# Высота одной строки управления. Фиксируем её, чтобы панель считала свою
+# высоту по содержимому и не «прыгала» при перерисовке.
+ROW_H = 26
+LABEL_W = 84
 
-class FloatSliderRow(QWidget):
-    """Подпись + QSlider + QDoubleSpinBox, синхронизированные. Излучает float."""
+
+class FlexibleDoubleValidator(QDoubleValidator):
+    """QDoubleValidator, принимающий И точку, И запятую как разделитель.
+
+    Штатный валидатор привязан к локали и признаёт только один разделитель.
+    Для геометрии это неудобно: в формулах пишут точку, а набирают на
+    русской раскладке запятую. Здесь перед проверкой запятая подменяется
+    точкой, а результат переводится в C-локаль.
+    """
+
+    def validate(self, text: str, pos: int):
+        return super().validate(text.replace(",", "."), pos)
+
+    def fixup(self, text: str) -> str:
+        return text.replace(",", ".")
+
+
+class NumberField(QWidget):
+    """Подпись + поле ввода числа без ограничений диапазона.
+
+    Раньше геометрия задавалась слайдером, и это мешало: диапазон слайдера
+    (например 0.2…12 м для базы) молча обрезал значения, а «случайный
+    источник» не мог выйти за ±10 м. Здесь диапазон не ограничен — значение
+    проверяется только на корректность числа и на физическую осмысленность
+    (нулевая база или неположительный c отбраковываются уже в расчёте).
+    """
 
     valueChanged = Signal(float)
 
-    def __init__(self, name: str, vmin: float, vmax: float, value: float,
-                 decimals: int = 1, step: float | None = None, parent=None):
+    def __init__(self, name: str, value: float, decimals: int = 3,
+                 minimum: float | None = None, suffix: str = "", parent=None):
         super().__init__(parent)
-        self._mul = 10 ** decimals
         self._value = float(value)
-        if step is None:
-            step = 1 / self._mul
+        self._decimals = decimals
+        self._minimum = minimum
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
+        lay.setAlignment(Qt.AlignVCenter)
+        self.setFixedHeight(ROW_H)
+
         lab = QLabel(name)
-        lab.setMinimumWidth(82)
+        lab.setMinimumWidth(LABEL_W)
+        lab.setFixedHeight(ROW_H)
 
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(int(vmin * self._mul), int(vmax * self._mul))
-        self.slider.setValue(int(round(self._value * self._mul)))
-
-        self.spin = QDoubleSpinBox()
-        self.spin.setRange(vmin, vmax)
-        self.spin.setDecimals(decimals)
-        self.spin.setSingleStep(step)
-        self.spin.setValue(self._value)
-
-        self.slider.valueChanged.connect(self._on_slider)
-        self.spin.valueChanged.connect(self._on_spin)
+        self.edit = QLineEdit(self._fmt(self._value))
+        self.edit.setFixedHeight(ROW_H)
+        self.edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        # QDoubleValidator по умолчанию следует ЛОКАЛИ и считает разделителем
+        # запятую: строки «1.5» и «-1.5» он помечал как Invalid, и точка при
+        # вводе просто не набиралась. Переводим валидатор в C-локаль, чтобы
+        # принималась точка — как и принято в формулах; запятую тоже
+        # поддерживаем, подменяя её в _on_edit.
+        v = FlexibleDoubleValidator(-1e12, 1e12, decimals, self)
+        v.setNotation(QDoubleValidator.StandardNotation)
+        v.setLocale(QLocale.c())
+        self.edit.setValidator(v)
+        self.edit.editingFinished.connect(self._on_edit)
+        self.edit.returnPressed.connect(self._on_edit)
 
         lay.addWidget(lab)
-        lay.addWidget(self.slider, 1)
-        lay.addWidget(self.spin)
+        lay.addWidget(self.edit, 1)
+        if suffix:
+            sfx = QLabel(suffix)
+            sfx.setFixedHeight(ROW_H)
+            lay.addWidget(sfx)
 
-    def _on_slider(self, v: int):
-        self._set(float(v) / self._mul)
+    def _fmt(self, v: float) -> str:
+        """Формат без потери смысла: мелкие значения не округляются в «0».
 
-    def _on_spin(self, v: float):
-        self._set(float(v))
+        Раньше 0.0001 при трёх знаках превращалось в «0.000» → «0», и поле
+        показывало ноль, хотя внутри лежало ненулевое число. Если при
+        заданной точности значение теряется, добавляем значащие цифры.
+        """
+        s = f"{v:.{self._decimals}f}"
+        if float(s or 0.0) == 0.0 and v != 0.0:
+            s = f"{v:.12g}"
+        elif "." in s:
+            # Убираем хвостовые нули: «2.000» читается хуже, чем «2».
+            s = s.rstrip("0").rstrip(".")
+        return s or "0"
+
+    def _on_edit(self):
+        txt = self.edit.text().strip().replace(",", ".")
+        try:
+            v = float(txt)
+        except ValueError:
+            self.edit.setText(self._fmt(self._value))  # откат к последнему верному
+            return
+        if self._minimum is not None and v < self._minimum:
+            v = self._minimum
+        self._set(v)
 
     def _set(self, v: float):
-        if abs(v - self._value) < 1e-9:
+        v = float(v)
+        if abs(v - self._value) < 1e-12:
+            self.edit.setText(self._fmt(v))
             return
-        self._value = float(v)
-        self.slider.blockSignals(True)
-        self.slider.setValue(int(round(v * self._mul)))
-        self.slider.blockSignals(False)
-        self.spin.blockSignals(True)
-        self.spin.setValue(v)
-        self.spin.blockSignals(False)
+        self._value = v
+        self.edit.setText(self._fmt(v))
         self.valueChanged.emit(self._value)
+
+    def set_value(self, v: float):
+        """Программно установить значение (используется «Случайный источник»)."""
+        self._set(v)
 
     def value(self) -> float:
         return self._value
@@ -104,6 +162,7 @@ class MainWindow(QMainWindow):
         self.gcc_views = visualize.make_gcc_canvas()
         self.gcc_views.canvas.setParent(self)
         self.analysis = None
+        self.noise_info = None
 
         self._build_ui()
         self._connect_ui()
@@ -131,12 +190,24 @@ class MainWindow(QMainWindow):
     def _build_ui(self):
         splitter = QSplitter(Qt.Horizontal)
 
+        # Левая панель: содержимое внутри QScrollArea. Своя высота панели
+        # фиксирована по содержимому (setWidgetResizable(True) + отсутствие
+        # растяжки), а если содержимое выше окна — появляется вертикальный
+        # скролл. Раньше панель растягивалась вместе с окном, и на невысоком
+        # экране нижние группы (WAV, кнопки) просто уезжали за границу.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setMinimumWidth(340)
         controls = self._build_controls()
+        scroll.setWidget(controls)
+
         left = QFrame()
-        left.setMinimumWidth(300)
         llay = QVBoxLayout(left)
-        llay.addWidget(controls)
-        llay.addStretch(1)
+        llay.setContentsMargins(0, 0, 0, 0)
+        llay.addWidget(scroll)
 
         right = QWidget()
         rlay = QVBoxLayout(right)
@@ -147,17 +218,19 @@ class MainWindow(QMainWindow):
 
         # Вкладка GCC-PHAT прокручивается в ОБОИХ направлениях, а канвас
         # сохраняет фиксированный размер, поэтому панели не сжимаются.
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.gcc_views.canvas)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.tabs.addTab(scroll, "GCC-PHAT")
+        gscroll = QScrollArea()
+        gscroll.setWidgetResizable(True)
+        gscroll.setWidget(self.gcc_views.canvas)
+        gscroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        gscroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.tabs.addTab(gscroll, "GCC-PHAT")
         rlay.addWidget(self.tabs, 1)
 
         splitter.addWidget(left)
         splitter.addWidget(right)
-        splitter.setSizes([320, 1040])
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([360, 1000])
         self.setCentralWidget(splitter)
 
         self.setStyleSheet(self._dark_css())
@@ -167,14 +240,62 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(box)
         lay.setSpacing(10)
 
-        self.row_sx = FloatSliderRow("sx", -SX_RANGE, SX_RANGE, DEFAULT_SX, 1)
-        self.row_sy = FloatSliderRow("sy", -SX_RANGE, SX_RANGE, DEFAULT_SY, 1)
-        self.row_L = FloatSliderRow("L, м", 0.2, 12.0, DEFAULT_L, 1)
-        self.row_c = FloatSliderRow("c, м/с", 100.0, 2000.0, DEFAULT_C, 0)
+        # Геометрия задаётся ПОЛЯМИ, а не слайдерами: диапазон не ограничен,
+        # можно ввести любую базу и любые координаты источника.
+        self.row_sx = NumberField("sx, м", DEFAULT_SX, 3)
+        self.row_sy = NumberField("sy, м", DEFAULT_SY, 3)
+        self.row_L = NumberField("L, м", DEFAULT_L, 3, minimum=1e-4)
+        self.row_c = NumberField("c, м/с", DEFAULT_C, 2, minimum=1e-3)
 
         lay.addLayout(self._group("Источник", [self.row_sx, self.row_sy]))
         lay.addLayout(self._group("Геометрия", [self.row_L]))
         lay.addLayout(self._group("Среда", [self.row_c]))
+
+        # ---- Шум на микрофонах ----
+        # Независимый процесс в каждом канале (см. noise.py). Амплитуда
+        # задаётся через SNR, а не напрямую: абсолютная амплитуда шума сама
+        # по себе ничего не значит, важен её масштаб относительно сигнала.
+        g_noise = QGroupBox("Шум на микрофонах")
+        vn = QVBoxLayout(g_noise)
+
+        h_nk = QHBoxLayout()
+        self.lbl_noise_name = QLabel("тип")
+        self.lbl_noise_name.setFixedWidth(LABEL_W)
+        self.cmb_noise = QComboBox()
+        for key, label in noise.NOISE_KINDS:
+            self.cmb_noise.addItem(label, key)
+        self.cmb_noise.setCurrentIndex(0)          # «без шума»
+        h_nk.addWidget(self.lbl_noise_name)
+        h_nk.addWidget(self.cmb_noise, 1)
+        vn.addLayout(h_nk)
+
+        h_snr = QHBoxLayout()
+        self.lbl_snr_name = QLabel("SNR, дБ")
+        self.lbl_snr_name.setFixedWidth(LABEL_W)
+        self.slider_snr = QSlider(Qt.Horizontal)
+        # −20…40 дБ: от «шум сильнее сигнала в 10 раз» до практически
+        # чистого сигнала. Шаг 1 дБ, значение читается справа от ползунка.
+        self.slider_snr.setRange(-20, 40)
+        self.slider_snr.setValue(20)
+        self.lbl_snr_val = QLabel()
+        self.lbl_snr_val.setFixedWidth(52)
+        h_snr.addWidget(self.lbl_snr_name)
+        h_snr.addWidget(self.slider_snr, 1)
+        h_snr.addWidget(self.lbl_snr_val)
+        vn.addLayout(h_snr)
+
+        # Реализация шума фиксируется seed-ом: при одном и том же seed
+        # сравнение параметров (окно, кадры, размер решётки) идёт на ОДНОМ
+        # И ТОМ ЖЕ шуме, иначе разброс результата не отличить от смены шума.
+        self.row_seed = NumberField("seed", 3, 0, minimum=0)
+        vn.addWidget(self.row_seed)
+
+        self.lbl_noise = QLabel("—")
+        self.lbl_noise.setFont(QFont("Consolas", 8))
+        self.lbl_noise.setWordWrap(True)
+        vn.addWidget(self.lbl_noise)
+
+        lay.addWidget(g_noise)
 
         # ---- GCC-PHAT: длина фрагмента n, выбор пары, таблица задержек ----
         g_phat = QGroupBox("GCC-PHAT")
@@ -221,6 +342,55 @@ class MainWindow(QMainWindow):
 
         lay.addWidget(g_phat)
 
+        # ---- Решатель: параметры оценки угла и сектора ----
+        g_solve = QGroupBox("Решатель (угол и сектор)")
+        vs = QVBoxLayout(g_solve)
+
+        h_f = QHBoxLayout()
+        h_f.addWidget(QLabel("кадров"))
+        self.slider_frames = QSlider(Qt.Horizontal)
+        self.slider_frames.setRange(1, 15)
+        self.slider_frames.setValue(DEFAULT_FRAMES)
+        self.lbl_frames = QLabel()
+        h_f.addWidget(self.slider_frames, 1)
+        h_f.addWidget(self.lbl_frames)
+        vs.addLayout(h_f)
+
+        h_sect = QHBoxLayout()
+        h_sect.addWidget(QLabel("макс. сектор"))
+        self.slider_sector = QSlider(Qt.Horizontal)
+        self.slider_sector.setRange(5, 180)
+        self.slider_sector.setValue(60)
+        self.lbl_sector = QLabel()
+        h_sect.addWidget(self.slider_sector, 1)
+        h_sect.addWidget(self.lbl_sector)
+        vs.addLayout(h_sect)
+
+        h_coh = QHBoxLayout()
+        h_coh.addWidget(QLabel("мин. когер."))
+        self.slider_coh = QSlider(Qt.Horizontal)
+        self.slider_coh.setRange(0, 100)
+        self.slider_coh.setValue(15)
+        self.lbl_coh = QLabel()
+        h_coh.addWidget(self.slider_coh, 1)
+        h_coh.addWidget(self.lbl_coh)
+        vs.addLayout(h_coh)
+
+        # Режим зоны убран: задача — направление на далеко летящий аппарат, и
+        # для неё верна только плосковолновая модель (5). Переключатель
+        # «ближняя/дальняя» оставлял возможность выбрать заведомо неверный
+        # режим, поэтому выбор сделан в пользу дальнего по умолчанию.
+        self.lbl_zone = QLabel("дальняя зона (плоская волна) — только азимут")
+        self.lbl_zone.setWordWrap(True)
+        vs.addWidget(self.lbl_zone)
+
+        self.lbl_solution = QLabel("—")
+        self.lbl_solution.setFont(QFont("Consolas", 8))
+        self.lbl_solution.setWordWrap(True)
+        vs.addWidget(self.lbl_solution)
+
+        lay.addWidget(g_solve)
+
         # wav
         g_wav = QGroupBox("WAV")
         vw = QVBoxLayout(g_wav)
@@ -245,6 +415,10 @@ class MainWindow(QMainWindow):
         h_act.addWidget(btn_reset)
         h_act.addWidget(btn_rand)
         lay.addLayout(h_act)
+
+        btn_zoom_sol = QPushButton("Приблизить к оценке (сектор)")
+        btn_zoom_sol.clicked.connect(self._zoom_to_solution)
+        lay.addWidget(btn_zoom_sol)
 
         self.lbl_status = QLabel("")
         self.lbl_status.setWordWrap(True)
@@ -271,6 +445,72 @@ class MainWindow(QMainWindow):
         self.slider_n.valueChanged.connect(self._on_n_changed)
         self.slider_start.valueChanged.connect(self._on_start_changed)
         self.cmb_pair.currentIndexChanged.connect(lambda _: self._update_corr())
+        self.slider_frames.valueChanged.connect(self._on_solver_changed)
+        self.slider_sector.valueChanged.connect(self._on_solver_changed)
+        self.slider_coh.valueChanged.connect(self._on_solver_changed)
+        self._sync_solver_labels()
+
+        # Шум: тип и SNR меняют каналы, значит влияют и на GCC-PHAT, и на
+        # решатель — поэтому refresh(). seed тоже: смена реализации шума при
+        # том же SNR даёт другой результат, и это надо видеть сразу.
+        self.cmb_noise.currentIndexChanged.connect(self._on_noise_changed)
+        self.slider_snr.valueChanged.connect(self._on_noise_changed)
+        self.row_seed.valueChanged.connect(self._on_noise_changed)
+        self._sync_noise_labels()
+
+    # --------------------------------------------------------------- шум
+    def noise_kind(self) -> str:
+        """Ключ выбранной модели шума ("none", "white", ...)."""
+        return self.cmb_noise.currentData() or "none"
+
+    def noise_params(self) -> dict:
+        return {
+            "noise_kind": self.noise_kind(),
+            "snr_db": float(self.slider_snr.value()),
+            "noise_seed": int(self.row_seed.value()),
+        }
+
+    def _sync_noise_labels(self):
+        v = self.slider_snr.value()
+        self.lbl_snr_val.setText(f"{v} дБ")
+        # При «без шума» ползунок SNR ни на что не влияет — гасим, чтобы это
+        # было видно, а не выяснялось по неизменному результату.
+        on = self.noise_kind() != "none"
+        self.slider_snr.setEnabled(on)
+        self.row_seed.setEnabled(on)
+
+    def _update_noise(self):
+        """Сводка по шуму: заданный и измеренный SNR, σ.
+
+        Измеренный SNR печатаем рядом с заданным намеренно. Их расхождение —
+        не мелочь: σ нормируется по мощности полезного участка сигнала, а
+        фильтр шума (например «ветер») убирает часть его мощности, поэтому
+        фактический SNR может отличаться на десятые доли дБ. Если расхождение
+        больше — значит сигнал в кадре тише, чем в среднем по записи.
+        """
+        info = getattr(self, "noise_info", None)
+        if not info or not info.get("enabled"):
+            self.lbl_noise.setText("шум выключен — каналы идеально когерентны")
+            return
+        self.lbl_noise.setText(
+            f"{info['kind_label']}\n"
+            f"SNR зад. {info['snr_target_db']:.0f} дБ, "
+            f"изм. {info['snr_db']:.2f} дБ\n"
+            f"σ = {info['sigma']:.5f}"
+        )
+
+    def _on_noise_changed(self, _v=None):
+        self._sync_noise_labels()
+        self.refresh()
+
+    def _sync_solver_labels(self):
+        self.lbl_frames.setText(str(self.slider_frames.value()))
+        self.lbl_sector.setText(f"{self.slider_sector.value()}°")
+        self.lbl_coh.setText(f"{self.slider_coh.value() / 100.0:.2f}")
+
+    def _on_solver_changed(self, _v=None):
+        self._sync_solver_labels()
+        self.refresh()
 
     def _sync_n_label(self):
         self.lbl_n.setText(str(self.slider_n.value()))
@@ -335,15 +575,29 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def _random_source(self):
+        """Случайный источник вокруг начала координат.
+
+        Размах привязан к текущей базе L (примерно ±4 базы), а не к жёсткой
+        константе: при большой решётке источник иначе всегда оказывался бы
+        внутри апертуры, где плосковолновая модель заведомо неприменима.
+        """
         import random
-        sx = random.uniform(-SX_RANGE, SX_RANGE)
-        sy = random.uniform(-SX_RANGE, SX_RANGE)
-        self.row_sx._set(sx)
-        self.row_sy._set(sy)
+        scale = max(4.0 * self.row_L.value(), 1.0)
+        sx = random.uniform(-scale, scale)
+        sy = random.uniform(-scale, scale)
+        self.row_sx.set_value(sx)
+        self.row_sy.set_value(sy)
         self.refresh()
 
     def reset_view(self):
         self.views.reset_view()
+
+    def _zoom_to_solution(self):
+        """Приблизить плоскость к найденной оценке, чтобы увидеть сектор."""
+        if self.solution is None:
+            self.lbl_status.setText("Сначала нужна оценка (загрузите WAV).")
+            return
+        self.views.zoom_to_solution(self.solution)
 
     # ------------------------------------------------------------ refresh
     def refresh(self):
@@ -354,15 +608,18 @@ class MainWindow(QMainWindow):
 
         dists = core.distances(self.params["sx"], self.params["sy"], self.params["L"])
         taus = core.arrival_times(dists, self.params["c"])
-        max_tau = float(taus.max())
-        signals = [
-            core.shift_signal(self.samples, float(t), self.sr, max_tau)
-            for t in taus
-        ]
+        nz = self.noise_params()
+        signals, noise_info = gcc.build_channels(
+            self.samples, self.sr, taus,
+            nz["noise_kind"], nz["snr_db"], nz["noise_seed"])
+        self.noise_info = noise_info
+        self._update_noise()
         self.views.update(self.params, signals, self.sr)
 
         # GCC-PHAT по одному фрагменту (только при загруженном сигнале)
         self.analysis = None
+        self.solution = None
+        self.multiframe = None
         if self.samples.size > 0:
             try:
                 self.analysis = gcc.analyze_frame(
@@ -371,6 +628,8 @@ class MainWindow(QMainWindow):
                     self.params["L"], self.params["c"],
                     self.slider_n.value(),
                     start_offset=self.slider_start.value(),
+                    noise_kind=nz["noise_kind"], snr_db=nz["snr_db"],
+                    noise_seed=nz["noise_seed"],
                 )
             except Exception as e:
                 self.lbl_table.setText(f"GCC-PHAT: {e}")
@@ -380,9 +639,91 @@ class MainWindow(QMainWindow):
             self.views.set_frame_span(self.analysis["start"],
                                       self.analysis["n"], self.sr)
             self._update_table()
+
+            # --- решатель: угол, дальность, сектор ---
+            try:
+                self.multiframe = gcc.analyze_multiframe(
+                    self.samples, self.sr,
+                    self.params["sx"], self.params["sy"],
+                    self.params["L"], self.params["c"],
+                    self.slider_n.value(),
+                    n_frames=self.slider_frames.value(),
+                    start_offset=self.slider_start.value(),
+                    noise_kind=nz["noise_kind"], snr_db=nz["snr_db"],
+                    noise_seed=nz["noise_seed"],
+                )
+            except Exception:
+                self.multiframe = None
+            try:
+                self.solution = solve.solve_from_analysis(
+                    self.analysis, self.sr, self.params["c"],
+                    theta_true_deg=self._true_bearing(),
+                    multiframe=self.multiframe,
+                    max_sector_deg=float(self.slider_sector.value()),
+                    min_coh_frac=self.slider_coh.value() / 100.0,
+                    far_field=True,
+                )
+            except Exception as e:
+                self.solution = None
+                self.lbl_solution.setText(f"Решатель: {e}")
+            self._update_solution()
+            self.gcc_views.update_all(
+                self.analysis, self.cmb_pair.currentIndex(), self.solution)
+            self.views.update_solution(self.solution)
         else:
             self.lbl_table.setText("нет данных")
+            self.lbl_solution.setText("нет данных")
             self.gcc_views.update_all(None)
+            self.views.update_solution(None)
+
+    def _true_bearing(self) -> float:
+        """Истинный азимут источника по заданным координатам (для проверки)."""
+        sx, sy = self.params["sx"], self.params["sy"]
+        return float(np.rad2deg(np.arctan2(sy, sx)) % 360.0)
+
+    def _update_solution(self):
+        """Сводка по решателю в боковой панели."""
+        sol = self.solution
+        if sol is None:
+            self.lbl_solution.setText("—")
+            return
+        conf = sol.get("confidence") or {}
+        lines = []
+        lines.append(f"азимут {sol['theta_deg']:>8.2f}°")
+        # Дальность в плосковолновой модели отсутствует в постановке —
+        # её не «не удалось измерить», её там нет вообще. Показываем это
+        # явно, чтобы пустое место не читалось как сбой.
+        if sol.get("far_field"):
+            lines.append("дальн. не оценивается (плоская волна)")
+        elif not sol.get("range_observable", True):
+            dr = sol.get("range_resolution", float("nan"))
+            # Формулировка намеренно про ФИЗИКУ, а не про размер сетки:
+            # дальность не наблюдается потому, что фронт на таком удалении
+            # неотличим от плоского, а не потому, что «не хватило области
+            # поиска». Числа (>11 м) — это край сетки, и они не измерение.
+            if np.isfinite(dr) and dr > 0:
+                lines.append(f"дальн. не изм. (решётка < {sol.get('search_extent', 0):.0f} м)")
+            else:
+                lines.append("дальн. не измеряется")
+        elif np.isfinite(sol.get("range", np.nan)):
+            lines.append(f"дальн. {sol['range']:>8.2f} м")
+        lines.append(f"сектор ±{sol['half_width_deg']:.2f}° "
+                     f"(ширина {sol['width_deg']:.2f}°)")
+        lines.append(f"  разреш. {sol['width_main_deg']:.2f}°  "
+                     f"разброс {sol['width_conf_deg']:.2f}°")
+        if conf:
+            lines.append(f"когер. {conf.get('coherence_frac', 0):.2f}   "
+                         f"кадров {conf.get('n_frames_used', 0)}")
+        lines.append(f"тон    {sol.get('tone_dominance', 0):.2f}")
+        if np.isfinite(sol.get("theta_true_deg", np.nan)):
+            d = abs(((sol["theta_deg"] - sol["theta_true_deg"]) + 180.0)
+                    % 360.0 - 180.0)
+            lines.append(f"истина {sol['theta_true_deg']:>8.2f}°  ошибка {d:.2f}°")
+        # if sol["ok"]:
+        #     lines.append("СТАТУС: оценка достоверна")
+        # else:
+        #     lines.append(f"СТАТУС: отклонено\n  {sol.get('reason', '')}")
+        self.lbl_solution.setText("\n".join(lines))
 
     def _update_table(self):
         """Таблица 6 задержек рядом с истинными + строка проверок."""
@@ -422,12 +763,26 @@ class MainWindow(QMainWindow):
         pairs = self.analysis["pairs"]
         if 0 <= idx < len(pairs):
             self.views.set_corr_pair(pairs[idx])
-            self.gcc_views.update_all(self.analysis, idx)
+            self.gcc_views.update_all(self.analysis, idx,
+                                      getattr(self, "solution", None))
 
     @staticmethod
     def _dark_css() -> str:
         return """
         QWidget { background-color: #16181d; color: #e8e8e8; font-size: 12px; }
+        QScrollArea { border: none; }
+        QScrollBar:vertical { background: #16181d; width: 12px; margin: 0; }
+        QScrollBar::handle:vertical { background: #3a3f4b; border-radius: 6px;
+                                      min-height: 30px; }
+        QScrollBar::handle:vertical:hover { background: #4c8bf5; }
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+            height: 0; }
+        QScrollBar:horizontal { background: #16181d; height: 12px; margin: 0; }
+        QScrollBar::handle:horizontal { background: #3a3f4b; border-radius: 6px;
+                                        min-width: 30px; }
+        QScrollBar::handle:horizontal:hover { background: #4c8bf5; }
+        QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+            width: 0; }
         QGroupBox { border: 1px solid #3a3f4b; border-radius: 6px;
                     margin-top: 10px; padding-top: 6px; }
         QGroupBox::title { subcontrol-origin: margin; left: 10px;

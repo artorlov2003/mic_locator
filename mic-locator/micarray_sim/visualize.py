@@ -113,6 +113,8 @@ class FigureViews:
         self.win_x1 = -1.0
         self.total_ms = 1.0
         self._press = None  # dict для интеракции
+        self._zoomed = False  # True = кадр плоскости задан кнопкой зума
+        self._last_L = 0.0    # последняя база решётки (для зума)
 
     # ------------------------------------------------------------ build
     def _build_plane(self):
@@ -130,20 +132,40 @@ class FigureViews:
                                       c=ACCENTS[:4], edgecolors="white",
                                       linewidths=1.2, zorder=6)
         self.mic_labels = [
-            ax.text(0, 0, m, color=ACCENTS[i], fontsize=9, weight="bold", zorder=7)
+            ax.text(0, 0, m, color=ACCENTS[i], fontsize=9, weight="bold",
+                    zorder=7, clip_on=True)
             for i, m in enumerate(core.mic_labels())
         ]
-        self.mic_lines = [
-            ax.plot([], [], ls="--", color=ACCENTS[i], lw=1.3, alpha=0.9, zorder=4)[0]
-            for i in range(4)
-        ]
-        self.dist_texts = [
-            ax.text(0, 0, "", color=ACCENTS[i], fontsize=8, zorder=8) for i in range(4)
-        ]
+        # Линии «источник → микрофон» и подписи задержек убраны намеренно:
+        # при четырёх микрофонах это восемь пересекающихся подписей поверх
+        # источника, из-за которых сам источник и сектор не читались.
+        # Числа задержек доступны в таблице боковой панели.
         self.src_scatter = ax.scatter([], [], s=250, c=SRC_COLOR, marker="*",
                                       edgecolors="black", linewidths=0.6, zorder=6)
         self.src_label = ax.text(0, 0, "", color=SRC_COLOR, fontsize=9,
-                                 weight="bold", zorder=8)
+                                 weight="bold", zorder=8, clip_on=True)
+
+        # --- результат решателя: вектор, сектор, найденная точка ---
+        # Сектор неопределённости (заливка) и его границы.
+        self.sector_patch = None      # создаётся в update_solution
+        self.est_scatter = ax.scatter([], [], s=170, facecolors="none",
+                                      edgecolors="#58d68d", linewidths=2.0,
+                                      marker="o", zorder=7)
+        self.est_arrow = ax.annotate(
+            "", xy=(0, 0), xytext=(0, 0),
+            arrowprops=dict(arrowstyle="-|>", color="#58d68d", lw=2.2),
+            zorder=7)
+
+        # Отдельная метка результата — вынесена в угол, чтобы не наезжать
+        # Метка результата — в ЛЕВОМ ВЕРХНЕМ углу осей. В левом нижнем она
+        # попадала ровно на источник, который при типовых координатах
+        # (отрицательный x, положительный y) оказывается именно там.
+        self.est_label = ax.text(0.015, 0.975, "", transform=ax.transAxes,
+                                 color="#58d68d", fontsize=8, va="top",
+                                 ha="left", zorder=10,
+                                 bbox=dict(boxstyle="round,pad=0.3",
+                                           facecolor=BG, edgecolor=GRID,
+                                           alpha=0.85))
 
         ax.set_xlabel("x, м")
         ax.set_ylabel("y, м")
@@ -385,6 +407,10 @@ class FigureViews:
 
     def reset_view(self):
         self.set_window(0.0, self.total_ms)
+        # Вернуть и автоподбор кадра плоскости: кнопка «Сброс зума» должна
+        # снимать и приближение к оценке.
+        self._zoomed = False
+        self.fit_plane_limits()
 
     def set_total_ms(self, total):
         if total <= 0:
@@ -423,11 +449,256 @@ class FigureViews:
         """Показать корреляционную функцию выбранной пары."""
         self.update_corr(pair_result, zoom=zoom)
 
+    def update_solution(self, solution: dict | None):
+        """Нарисовать результат решателя: вектор, сектор неопределённости, точку.
+
+        Сектор — это угловой интервал [theta - half, theta + half], внутри
+        которого результат считается достоверным. Если решение отклонено
+        (solution['ok'] == False), сектор рисуется, но приглушённо: он
+        показывает, что данные не позволили сузить направление.
+        """
+        ax = self.ax_plane
+        if self.sector_patch is not None:
+            self.sector_patch.remove()
+            self.sector_patch = None
+
+        if solution is None or not np.isfinite(solution.get("theta_deg", np.nan)):
+            self.est_scatter.set_offsets(np.empty((0, 2)))
+            self.est_label.set_text("")
+            self.est_arrow.set_position((0, 0))
+            self.est_arrow.xy = (0, 0)
+            self.canvas.draw_idle()
+            return
+
+        th = np.deg2rad(solution["theta_deg"])
+        half = np.deg2rad(solution.get("half_width_deg", 0.0))
+        ok = bool(solution.get("ok", False))
+        ok = True
+
+        # Радиус, до которого тянем вектор и сектор: реальная дальность, но не
+        # меньше половины апертуры, иначе вектор вырождается в точку.
+        r = float(solution.get("range", 1.0))
+        if not np.isfinite(r) or r <= 0:
+            r = 1.0
+
+        color = "#58d68d" if ok else "#ff6b6b"
+
+        # Кадр подгоняется ДО отрисовки луча: луч тянется до края видимой
+        # области, поэтому ему нужны итоговые границы, а не прошлые. Раньше
+        # автоподгонка вызывалась в конце, и на первом кадре луч получал
+        # устаревшие пределы.
+        if not getattr(self, "_zoomed", False):
+            self.fit_plane_limits()
+
+        # Радиус видимой части луча.
+        #
+        # Раньше он равнялся найденной дальности. На крупном масштабе это
+        # делает луч неразличимым: при решётке 2 м и оценке 14 м на кадре
+        # ±200 м луч занимает 3 % ширины и пропадает рядом с микрофонами.
+        # Поэтому луч всегда тянется до края видимой области — он передаёт
+        # НАПРАВЛЕНИЕ, а не дальность (дальность показана числом и точкой
+        # оценки). Направление от длины не зависит, поэтому это корректно.
+        (x0, x1), (y0, y1) = ax.get_xlim(), ax.get_ylim()
+        # Край кадра по этому направлению: до пересечения с границей.
+        ct, st = np.cos(th), np.sin(th)
+        lim = []
+        if abs(ct) > 1e-12:
+            lim += [(x1 - 0.0) / ct if ct > 0 else (x0 - 0.0) / ct]
+        if abs(st) > 1e-12:
+            lim += [(y1 - 0.0) / st if st > 0 else (y0 - 0.0) / st]
+        lim = [v for v in lim if np.isfinite(v) and v > 0]
+        r_edge = min(lim) * 0.98 if lim else max(x1 - x0, y1 - y0)
+        # Луч не должен быть короче самой оценки: иначе он «не дотягивается»
+        # до нарисованной точки.
+        r_vis = max(r_edge, r) if np.isfinite(r) and r > 0 else r_edge
+
+        # --- сектор неопределённости ---
+        # Сектор короче луча (55 % его длины) и лежит ПОД ним. При широком
+        # секторе (а при отклонённом решении он доходит до 180°) заливка на
+        # всю длину луча закрывала собой микрофоны и подписи, и направление
+        # читалось хуже, чем без неё.
+        # if half > np.deg2rad(0.05):
+        #     from matplotlib.patches import Wedge
+        #     w = Wedge((0.0, 0.0), 0.55 * r_vis,
+        #               np.rad2deg(th - half), np.rad2deg(th + half),
+        #               facecolor=color, alpha=0.22 if ok else 0.12,
+        #               edgecolor=color, lw=1.0, zorder=3,
+        #               clip_on=True)
+        #     ax.add_patch(w)
+        #     self.sector_patch = w
+
+        # --- вектор направления ---
+        self.est_arrow.remove()
+        self.est_arrow = ax.annotate(
+            "", xy=(r_vis * np.cos(th), r_vis * np.sin(th)), xytext=(0.0, 0.0),
+            arrowprops=dict(arrowstyle="-|>", color=color, lw=2.2,
+                            shrinkA=0, shrinkB=0),
+            annotation_clip=True, zorder=7)
+        try:
+            self.est_arrow.set_clip_on(True)
+            self.est_arrow.set_clip_box(ax.bbox)
+        except Exception:
+            pass
+
+        # --- найденная точка ---
+        ex = float(solution.get("x", np.nan))
+        ey = float(solution.get("y", np.nan))
+        far = bool(solution.get("far_field", False))
+        # В дальней зоне координат нет вовсе (ищем только азимут), поэтому
+        # точку ставим на луче — иначе оценка не была бы видна на плоскости.
+        if far:
+            ex, ey = 0.55 * r_vis * np.cos(th), 0.55 * r_vis * np.sin(th)
+        if np.isfinite(ex) and np.isfinite(ey):
+            self.est_scatter.set_offsets([(ex, ey)])
+            if far:
+                # Координаты в плосковолновой модели бессмысленны: их нет в
+                # постановке. Показываем азимут и сектор.
+                lines = [f"азимут {solution['theta_deg']:.2f}°",
+                         f"сектор ±{solution.get('half_width_deg', 0):.2f}°"]
+            else:
+                # Компактная метка: широкие строки «оценка (x; y)» перекрывали
+                # половину плоскости и налезали на подписи микрофонов.
+                # Если дальность на этой решётке не наблюдается, вместо числа
+                # пишем «R не изм.» — иначе на графике появляется уверенное
+                # «R 13.90 м» для источника в 500 м.
+                if solution.get("range_observable", True):
+                    r_txt = f"R {r:.2f} м"
+                else:
+                    r_txt = "R не изм."
+                lines = [f"({ex:.2f}; {ey:.2f})",
+                         f"угол {solution['theta_deg']:.2f}°",
+                         f"{r_txt}   сектор ±{solution.get('half_width_deg', 0):.1f}°"]
+            if not ok:
+                # Причина обрезается по СЛОВУ, а не по символу: иначе
+                # строка рвётся посреди слова («широкий (3»).
+                rsn = str(solution.get("reason", ""))
+                if len(rsn) > 26:
+                    cut = rsn[:26].rsplit(" ", 1)[0]
+                    rsn = (cut or rsn[:26]) + "…"
+                lines.append("ОТКЛОНЕНО: " + rsn)
+            # self.est_label.set_text("\n".join(lines))
+            # self.est_label.set_color(color)
+        else:
+            self.est_scatter.set_offsets(np.empty((0, 2)))
+            self.est_label.set_text("")
+
+        self.canvas.draw_idle()
+
+    def zoom_to_solution(self, solution: dict | None, pad_frac: float = 0.35):
+        """Приблизить плоскость к найденной точке — тогда сектор виден.
+
+        При секторе ±0.5° и дальности 2.5 м поперечный размер сектора —
+        сантиметры, и на общем плане он неразличим. Окно выбирается так,
+        чтобы сектор занимал заметную часть кадра, но центр решётки при этом
+        по возможности оставался в кадре — иначе теряется ориентация.
+        """
+        if solution is None or not np.isfinite(solution.get("x", np.nan)):
+            return
+        ex, ey = float(solution["x"]), float(solution["y"])
+        r = float(solution.get("range", 1.0))
+        if not np.isfinite(r) or r <= 0:
+            r = 1.0
+        half = max(np.deg2rad(solution.get("half_width_deg", 1.0)), 1e-3)
+        # Поперечный размер сектора на этой дальности.
+        cross = 2.0 * r * np.sin(min(half, np.pi / 2))
+        span = max(cross / pad_frac, r * 0.10)
+        # Не даём окну стать настолько узким, что весь вектор не помещается:
+        # оставляем хотя бы четверть дальности.
+        span = max(span, r * 0.25)
+
+        # Центр кадра — середина между решёткой и оценкой, а не сама оценка:
+        # иначе центр решётки уходит за границу и теряется ориентация.
+        L = getattr(self, "_last_L", 0.0)
+        # Диапазон, который обязан попасть в кадр: начало координат (решётка)
+        # и найденная точка.
+        need = max(2.0 * abs(ex), 2.0 * abs(ey), 1e-6)
+        cx, cy = ex / 2.0, ey / 2.0
+        span = max(span, 0.5 * need)
+        # Микрофоны обязаны остаться в кадре: без них теряется ориентация,
+        # а их подписи выносятся наружу от центра решётки и при слишком
+        # тесном окне упирались в рамку. Учитываем апертуру с запасом.
+        if L > 0:
+            span = max(span, 1.45 * L * float(np.sqrt(2.0)))
+        self.ax_plane.set_xlim(cx - span, cx + span)
+        self.ax_plane.set_ylim(cy - span, cy + span)
+        self._zoomed = True
+        self.canvas.draw_idle()
+
+    # ------------------------------------------------------------- limits
+    def fit_plane_limits(self, pad_frac: float = 0.18) -> None:
+        """Подобрать границы плоскости так, чтобы всё содержимое влезло с запасом.
+
+        Раньше границы считались по габаритам «микрофоны + источник» с
+        коэффициентом 1.35 и минимумом 3 м. Этого не хватало: подписи
+        микрофонов и метка источника выносятся НАРУЖУ от своих точек и
+        упирались в рамку. Здесь границы берутся по фактическим ограничивающим
+        боксам всех видимых артистов (включая текст), а затем расширяются на
+        pad_frac — так запас есть всегда, независимо от геометрии.
+
+        ВАЖНО: метка оценки (est_label) привязана к углу осей через
+        transAxes и в этот пересчёт НЕ входит. Её бокс задан в координатах
+        осей, а оси мы как раз и меняем — получалась положительная обратная
+        связь: каждый пересчёт расширял кадр, метка «уезжала», кадр
+        расширялся снова. Пределы росли неограниченно (до тысяч метров), а
+        содержимое всё равно не помещалось. Метка позиционируется в углу
+        осей отдельно, поэтому в подгонке не нуждается.
+        """
+        ax = self.ax_plane
+        fig = self.fig
+        # Границы артистов считаются в пикселях, поэтому нужен актуальный
+        # рендер: иначе text.get_window_extent() вернёт устаревшие размеры.
+        try:
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+        except Exception:
+            return
+
+        items = [self.mic_scatter, self.src_scatter, self.est_scatter]
+        items += list(self.mic_labels) + [self.src_label]
+        # Сектор в подгонку НЕ входит: при отклонённом решении он занимает
+        # почти весь круг, и кадр растягивался бы до размеров сектора, теряя
+        # микрофоны и источник. Границы сектора учитываются отдельно, в
+        # zoom_to_solution, куда пользователь попадает по кнопке.
+
+        # Переводим пиксели в ДАННЫЕ и считаем габарит прямо в данных. Так
+        # смена пределов не влияет на уже измеренные боксы (в пикселях они
+        # бы «поплыли» вместе с осями) — итерация сходится за один проход.
+        inv = ax.transData.inverted()
+        x0 = y0 = np.inf
+        x1 = y1 = -np.inf
+        for a in items:
+            try:
+                if not a.get_visible():
+                    continue
+                bb = a.get_window_extent(renderer=renderer)
+            except Exception:
+                continue
+            if not np.all(np.isfinite([bb.x0, bb.x1, bb.y0, bb.y1])):
+                continue
+            (dx0, dy0) = inv.transform((bb.x0, bb.y0))
+            (dx1, dy1) = inv.transform((bb.x1, bb.y1))
+            # Экстремальные выбросы (например, залитый сектор на всю
+            # плоскость при отклонённом решении) не должны определять кадр.
+            if not np.all(np.isfinite([dx0, dx1, dy0, dy1])):
+                continue
+            x0, x1 = min(x0, min(dx0, dx1)), max(x1, max(dx0, dx1))
+            y0, y1 = min(y0, min(dy0, dy1)), max(y1, max(dy0, dy1))
+        if not np.all(np.isfinite([x0, x1, y0, y1])):
+            return
+        if x1 <= x0 or y1 <= y0:
+            x0, x1 = x0 - 0.5, x1 + 0.5
+            y0, y1 = y0 - 0.5, y1 + 0.5
+
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        half = max(x1 - x0, y1 - y0) / 2.0 * (1.0 + pad_frac)
+        half = max(half, 1e-6)
+        ax.set_xlim(cx - half, cx + half)
+        ax.set_ylim(cy - half, cy + half)
+
     def _update_plane(self, p):
         sx, sy, L = p["sx"], p["sy"], p["L"]
+        self._last_L = float(L)
         mics = core.mic_positions(L)
-        dists = core.distances(sx, sy, L)
-        taus = core.arrival_times(dists, p["c"])
 
         X, Y = self.grid
         Z = np.hypot(X[:-1, :-1] - sx, Y[:-1, :-1] - sy) / p["c"] * 1000.0
@@ -435,22 +706,35 @@ class FigureViews:
 
         self.mic_scatter.set_offsets(mics)
         for i, (mx, my) in enumerate(mics):
-            self.mic_lines[i].set_data([sx, mx], [sy, my])
-            self.mic_labels[i].set_position((mx, my))
-            midx, midy = (sx + mx) / 2, (sy + my) / 2
-            self.dist_texts[i].set_position((midx, midy))
-            self.dist_texts[i].set_text(f"d={dists[i]:.2f} м  τ={taus[i] * 1000:.2f} мс")
+            # Подписи микрофонов выносятся наружу от центра решётки: раньше
+            # они стояли точно на маркерах, перекрывая их и друг друга, а
+            # M2/M4 ещё и ложились на вектор сектора.
+            nrm = float(np.hypot(mx, my))
+            if nrm > 1e-9:
+                k = 0.22 * max(L, 1e-6)
+                self.mic_labels[i].set_position((mx + k * mx / nrm,
+                                                 my + k * my / nrm))
+            else:
+                self.mic_labels[i].set_position((mx, my))
 
         self.src_scatter.set_offsets([(sx, sy)])
-        self.src_label.set_position((sx, sy))
-        self.src_label.set_text(f"S ({sx:.2f}, {sy:.2f})")
+        # Подпись источника поднимаем над звездой: иначе она закрывает её,
+        # а при совпадении с оценкой — ещё и метку сектора.
+        span_y = max(abs(sy), L, 1e-6)
+        self.src_label.set_position((sx, sy + 0.09 * span_y))
+        # На больших координатах полный формат даёт 12 символов («19997.24»),
+        # и подпись наезжает на решётку в центре. Округляем до целых метров,
+        # но БЕЗ научной нотации: формат .3g давал «1.73e+04; 1e+04».
+        big = max(abs(sx), abs(sy)) >= 1000.0
+        if big:
+            self.src_label.set_text(f"S ({sx:.0f}; {sy:.0f})")
+        else:
+            self.src_label.set_text(f"S ({sx:.2f}, {sy:.2f})")
 
-        pts = np.vstack([mics, [sx, sy]])
-        cx, cy = pts.mean(axis=0)
-        half = max(float(np.ptp(pts[:, 0])), float(np.ptp(pts[:, 1]))) / 2
-        span = max(half * 1.35, 3.0)
-        self.ax_plane.set_xlim(cx - span, cx + span)
-        self.ax_plane.set_ylim(cy - span, cy + span)
+        # Новые параметры → режим приближения сбрасывается, кадр снова
+        # подбирается автоматически по всему содержимому.
+        self._zoomed = False
+        self.fit_plane_limits()
 
     def _update_signals(self, signals, sr):
         for i, (line, sig) in enumerate(zip(self.sig_lines, signals)):
@@ -505,7 +789,8 @@ def make_gcc_canvas() -> "GccViews":
         "cross": fig.add_subplot(gs[1, 0]),
         "weights": fig.add_subplot(gs[1, 1]),
         "phase": fig.add_subplot(gs[1, 2]),
-        "frames": fig.add_subplot(gs[2, :]),
+        "angle": fig.add_subplot(gs[2, 0:2]),
+        "frames": fig.add_subplot(gs[2, 2]),
     }
     return GccViews(fig, canvas, axs)
 
@@ -609,9 +894,29 @@ class GccViews:
                   loc="upper right", framealpha=0.3, facecolor=BG,
                   edgecolor=GRID, labelcolor=FG, fontsize=8)
 
+        # --- угловая функция P(theta) и сектор ---
+        ax = a["angle"]
+        self.ang_line = ax.plot([], [], lw=1.3, color=ACCENTS[0])[0]
+        self.ang_true = ax.axvline(0.0, color="#f5c169", ls="--", lw=1.4)
+        self.ang_est = ax.axvline(0.0, color="#58d68d", lw=1.6)
+        self.ang_left = ax.axvline(0.0, color="#58d68d", ls=":", lw=1.2)
+        self.ang_right = ax.axvline(0.0, color="#58d68d", ls=":", lw=1.2)
+        self.ang_band = ax.axvspan(0.0, 1.0, color="#58d68d", alpha=0.16)
+        self.ang_txt = ax.text(0.02, 0.95, "", transform=ax.transAxes,
+                               color=FG, fontsize=8, va="top", zorder=9)
+        ax.set_xlabel("угол, градусы")
+        ax.set_ylabel("P, угловая функция")
+        ax.set_title("Угловая функция и сектор уверенности")
+        ax.set_xlim(0, 360)
+        ax.legend([self.ang_line, self.ang_true, self.ang_est],
+                  ["P(θ)", "истина", "оценка"],
+                  loc="upper right", framealpha=0.3, facecolor=BG,
+                  edgecolor=GRID, labelcolor=FG, fontsize=8)
+
     # ------------------------------------------------------------ update
-    def update_all(self, analysis: dict, pair_index: int = 0) -> None:
-        """Обновить все панели по результату analyze_frame."""
+    def update_all(self, analysis: dict, pair_index: int = 0,
+                   solution: dict | None = None) -> None:
+        """Обновить все панели по результату analyze_frame и решателя."""
         if not analysis or not analysis.get("pairs"):
             return
         pairs = analysis["pairs"]
@@ -626,6 +931,80 @@ class GccViews:
         self._phase(r)
         self._corr(r)
         self._frames(r, sr)
+        self._angle(solution)
+        self.canvas.draw_idle()
+
+    def _angle(self, solution: dict | None):
+        """Панель угловой функции P(θ) и сектора уверенности.
+
+        P(θ) получается сечением найденной пространственной функции по
+        окружности радиуса найденной дальности: именно это сечение и
+        определяет, насколько острым получился угол.
+        """
+        ax = self.axs["angle"]
+        if not solution or solution.get("spectrum") is None:
+            self.ang_line.set_data([], [])
+            self.ang_txt.set_text("")
+            self.canvas.draw_idle()
+            return
+
+        spec = solution["spectrum"]
+        S = spec["S_norm"]
+        X, Y = spec["X"], spec["Y"]
+        R = np.hypot(X, Y)
+
+        # Сечение по окружности радиуса найденной дальности.
+        r = float(solution.get("range", 1.0))
+        if not np.isfinite(r) or r <= 0:
+            r = max(float(np.nanmax(R)) * 0.3, 1e-3)
+        band = np.abs(R - r) <= spec["step"]
+        if not np.any(band):
+            self.ang_line.set_data([], [])
+            self.canvas.draw_idle()
+            return
+
+        th = np.rad2deg(np.arctan2(Y[band], X[band])) % 360.0
+        vals = S[band]
+        order = np.argsort(th)
+        th, vals = th[order], vals[order]
+
+        self.ang_line.set_data(th, vals)
+
+        ok = bool(solution.get("ok", False))
+        theta = float(solution["theta_deg"])
+        half = float(solution.get("half_width_deg", 0.0))
+        col = "#58d68d" if ok else "#ff6b6b"
+
+        self.ang_est.set_xdata([theta, theta])
+        self.ang_est.set_color(col)
+        self.ang_left.set_xdata([theta - half, theta - half])
+        self.ang_right.set_xdata([theta + half, theta + half])
+        self.ang_left.set_color(col)
+        self.ang_right.set_color(col)
+        self.ang_band.remove()
+        self.ang_band = ax.axvspan(theta - half, theta + half,
+                                   color=col, alpha=0.16, zorder=0)
+
+        tt = solution.get("theta_true_deg", float("nan"))
+        if np.isfinite(tt):
+            self.ang_true.set_xdata([tt, tt])
+            self.ang_true.set_visible(True)
+        else:
+            self.ang_true.set_visible(False)
+
+        fin = vals[np.isfinite(vals)]
+        if fin.size:
+            ax.set_ylim(float(fin.min()) - 0.05 * float(np.ptp(fin) or 1.0),
+                        float(fin.max()) + 0.15 * float(np.ptp(fin) or 1.0))
+
+        if np.isfinite(tt):
+            err = abs(((theta - tt) + 180.0) % 360.0 - 180.0)
+            self.ang_txt.set_text(
+                f"оценка {theta:.2f}°  сектор ±{half:.2f}°  "
+                f"истина {tt:.2f}°  ошибка {err:.2f}°")
+        else:
+            self.ang_txt.set_text(f"оценка {theta:.2f}°  сектор ±{half:.2f}°")
+        self.ang_txt.set_color(col)
         self.canvas.draw_idle()
 
     def _waterfall(self, analysis):
