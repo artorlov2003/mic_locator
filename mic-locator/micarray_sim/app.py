@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 
-from . import core, gcc, solve, visualize, noise
+from . import core, gcc, solve, visualize, noise, prepare
 
 DEFAULT_C = core.SPEED_OF_SOUND
 DEFAULT_L = 2.0
@@ -170,6 +170,8 @@ class MainWindow(QMainWindow):
         self.gcc_views.canvas.setParent(self)
         self.analysis = None
         self.noise_info = None
+        self.denoise_info = None
+        self.denoise_settings_obj = None
 
         self._build_ui()
         self._connect_ui()
@@ -322,6 +324,49 @@ class MainWindow(QMainWindow):
         vn.addWidget(self.lbl_noise)
 
         lay.addWidget(g_noise)
+
+        # ---- Шумоподавление (acoustic_preprocess) ----
+        # Отдельная группа, потому что это ВТОРОЙ, независимый этап: сначала
+        # на каналы накладывается шум (модель наблюдения), потом из записи
+        # пытаются этот шум убрать. Смешивать их в одну группу нельзя —
+        # пользователь должен видеть, что это разные вещи: «шум» ухудшает
+        # данные для проверки устойчивости, «шумоподавление» пытается
+        # улучшить уже имеющиеся.
+        g_den = QGroupBox("Шумоподавление")
+        vd = QVBoxLayout(g_den)
+
+        h_dm = QHBoxLayout()
+        self.lbl_den_name = QLabel("режим")
+        self.lbl_den_name.setFixedWidth(LABEL_W)
+        self.cmb_denoise = QComboBox()
+        for key, label in prepare.DENOISE_MODES:
+            self.cmb_denoise.addItem(label, key)
+        self.cmb_denoise.setCurrentIndex(0)        # «выключено»
+        h_dm.addWidget(self.lbl_den_name)
+        h_dm.addWidget(self.cmb_denoise, 1)
+        vd.addLayout(h_dm)
+
+        self.row_low = NumberField("низ, Гц", prepare.DEFAULT_LOW_HZ, 1,
+                                   minimum=1.0)
+        self.row_high = NumberField("верх, Гц", prepare.DEFAULT_HIGH_HZ, 1,
+                                    minimum=1.0)
+        vd.addWidget(self.row_low)
+        vd.addWidget(self.row_high)
+
+        self.lbl_denoise = QLabel("—")
+        self.lbl_denoise.setFont(QFont("Consolas", 8))
+        self.lbl_denoise.setWordWrap(True)
+        vd.addWidget(self.lbl_denoise)
+
+        if not prepare.AC_PREPROCESS_AVAILABLE:
+            # Пакет необязателен (нужен scipy). Если его нет, честно пишем
+            # это в интерфейсе и гасим управление, вместо того чтобы
+            # оставлять рабочие на вид органы, ни на что не влияющие.
+            self.lbl_denoise.setText(
+                "пакет acoustic_preprocess недоступен")
+            self.cmb_denoise.setEnabled(False)
+
+        lay.addWidget(g_den)
 
         # ---- GCC-PHAT: длина фрагмента n, выбор пары, таблица задержек ----
         g_phat = QGroupBox("GCC-PHAT")
@@ -493,6 +538,13 @@ class MainWindow(QMainWindow):
         self.row_seed.valueChanged.connect(self._on_noise_changed)
         self._sync_noise_labels()
 
+        # Шумоподавление меняет те же каналы, что уходят и в отрисовку, и в
+        # GCC-PHAT, и в решатель, поэтому любое изменение — refresh().
+        self.cmb_denoise.currentIndexChanged.connect(self._on_denoise_changed)
+        self.row_low.valueChanged.connect(self._on_denoise_changed)
+        self.row_high.valueChanged.connect(self._on_denoise_changed)
+        self._sync_denoise_labels()
+
     # --------------------------------------------------------------- шум
     def noise_kind(self) -> str:
         """Ключ выбранной модели шума ("none", "white", ...)."""
@@ -536,6 +588,54 @@ class MainWindow(QMainWindow):
 
     def _on_noise_changed(self, _v=None):
         self._sync_noise_labels()
+        self.refresh()
+
+    # ------------------------------------------------------ шумоподавление
+    def denoise_mode(self) -> str:
+        """Ключ выбранного режима ("off", "band", "spec", "all")."""
+        return self.cmb_denoise.currentData() or "off"
+
+    def denoise_settings(self) -> prepare.DenoiseSettings:
+        """Собрать параметры фильтрации из органов управления."""
+        return prepare.DenoiseSettings(
+            mode=self.denoise_mode(),
+            low_hz=float(self.row_low.value()),
+            high_hz=float(self.row_high.value()),
+        )
+
+    def _sync_denoise_labels(self):
+        """Погасить полосу, когда она ни на что не влияет.
+
+        При «выключено» границы частот не используются вовсе. Активные на вид
+        поля создавали бы ложное впечатление, что настройка действует.
+        """
+        on = self.denoise_mode() != "off" and prepare.AC_PREPROCESS_AVAILABLE
+        self.row_low.setEnabled(on)
+        self.row_high.setEnabled(on)
+
+    def _update_denoise(self):
+        """Сводка по фильтрации: применена ли, в какой полосе и с каким итогом."""
+        info = getattr(self, "denoise_info", None)
+        if not info:
+            self.lbl_denoise.setText("—")
+            return
+        if not info.get("ok", True):
+            self.lbl_denoise.setText(f"не применено: {info.get('reason')}")
+            return
+        if not info.get("applied"):
+            self.lbl_denoise.setText(info.get("reason") or "выключено")
+            return
+        lines = [f"{info.get('mode_label')}: {info.get('band')}"]
+        if "gain_db" in info:
+            lines.append(f"изменение RMS {info['gain_db']:+.2f} дБ")
+        if info.get("reference_used"):
+            lines.append("эталон шума: синтетический")
+        if info.get("warnings"):
+            lines.append(f"предупреждений: {len(info['warnings'])}")
+        self.lbl_denoise.setText("\n".join(lines))
+
+    def _on_denoise_changed(self, _v=None):
+        self._sync_denoise_labels()
         self.refresh()
 
     def _sync_solver_labels(self):
@@ -681,11 +781,22 @@ class MainWindow(QMainWindow):
                                self.params["L"], m)
         taus = core.arrival_times(dists, self.params["c"])
         nz = self.noise_params()
-        signals, noise_info = gcc.build_channels(
+        # ЕДИНАЯ точка подготовки каналов: шум + шумоподавление. Тот же самый
+        # prepare_channels вызывается внутри analyze_frame/analyze_multiframe,
+        # поэтому на экране и в расчёте гарантированно один и тот же сигнал.
+        # Раньше здесь был прямой вызов gcc.build_channels, и после
+        # подключения фильтрации экран показывал бы неотфильтрованный звук,
+        # тогда как TDOA считался бы по отфильтрованному.
+        self.denoise_settings_obj = self.denoise_settings()
+        prep = prepare.prepare_channels(
             self.samples, self.sr, taus,
-            nz["noise_kind"], nz["snr_db"], nz["noise_seed"])
-        self.noise_info = noise_info
+            nz["noise_kind"], nz["snr_db"], nz["noise_seed"],
+            denoise=self.denoise_settings_obj)
+        signals = prep.channels
+        self.noise_info = prep.noise_info
+        self.denoise_info = prep.denoise_info
         self._update_noise()
+        self._update_denoise()
         self.views.update(self.params, signals, self.sr)
 
         # GCC-PHAT по одному фрагменту (только при загруженном сигнале)
@@ -702,6 +813,7 @@ class MainWindow(QMainWindow):
                     start_offset=self.slider_start.value(),
                     noise_kind=nz["noise_kind"], snr_db=nz["snr_db"],
                     noise_seed=nz["noise_seed"], m=m,
+                    denoise=self.denoise_settings_obj,
                 )
             except Exception as e:
                 self.lbl_table.setText(f"GCC-PHAT: {e}")
@@ -723,6 +835,7 @@ class MainWindow(QMainWindow):
                     start_offset=self.slider_start.value(),
                     noise_kind=nz["noise_kind"], snr_db=nz["snr_db"],
                     noise_seed=nz["noise_seed"], m=m,
+                    denoise=self.denoise_settings_obj,
                 )
             except Exception:
                 self.multiframe = None

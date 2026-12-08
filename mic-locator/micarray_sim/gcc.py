@@ -30,6 +30,7 @@ import numpy as np
 
 from . import core
 from . import noise as noise_mod
+from . import prepare as prepare_mod
 
 EPS = 1e-12  # регуляризатор знаменателя PHAT (п. 5 плана)
 
@@ -359,7 +360,8 @@ def analyze_multiframe(samples: np.ndarray, sr: int, sx: float, sy: float,
                        hop: int | None = None, eps: float = EPS,
                        start_offset: int = 0, noise_kind: str = "none",
                        snr_db: float = 20.0, noise_seed: int = 0,
-                       m: int = 4) -> dict:
+                       m: int = 4,
+                       denoise=None) -> dict:
     """Анализ по нескольким перекрывающимся кадрам.
 
     Зачем это нужно. Одиночный кадр не позволяет оценить, насколько
@@ -378,13 +380,19 @@ def analyze_multiframe(samples: np.ndarray, sr: int, sx: float, sy: float,
     noise_kind / snr_db / noise_seed — аддитивный шум на микрофонах
     (модуль noise). "none" выключает его; seed фиксирует реализацию, чтобы
     сравнение параметров шло на одном и том же шуме.
+
+    denoise — prepare.DenoiseSettings. Фильтрация выполняется ДО нарезки на
+    кадры, по всей записи: методы некаузальны, и обработка каждого кадра
+    отдельно дала бы свои краевые эффекты в каждом канале, то есть
+    искусственный межканальный сдвиг — прямую ошибку TDOA.
     """
     pos = core.mic_positions(L, m)
     m = pos.shape[0]
     taus = core.arrival_times(core.distances(sx, sy, L, m), c)
-    max_tau = float(taus.max())
-    channels, noise_info = build_channels(samples, sr, taus, noise_kind, snr_db,
-                                          noise_seed)
+    prep = prepare_mod.prepare_channels(
+        samples, sr, taus, noise_kind, snr_db, noise_seed, denoise=denoise)
+    channels = prep.channels
+    noise_info = prep.noise_info
 
     true_pairs = core.pair_delays(taus)
     max_lags = np.array([core.max_pair_lag(pos, i, j, c, sr)
@@ -462,6 +470,7 @@ def analyze_multiframe(samples: np.ndarray, sr: int, sx: float, sy: float,
         "coherence": coh,
         "frames_per_ch": frames_per_ch,
         "noise": noise_info,
+        "denoise": prep.denoise_info,
     }
 
 
@@ -470,7 +479,8 @@ def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
                   L: float, c: float, n: int, eps: float = EPS,
                   start_offset: int = 0, noise_kind: str = "none",
                   snr_db: float = 20.0, noise_seed: int = 0,
-                  m: int = 4) -> dict:
+                  m: int = 4,
+                  denoise=None) -> dict:
     """Полный анализ одного фрагмента: эталон, все пары, проверки.
 
     samples — моно-сигнал-источник (то, что подаётся в shift_signal).
@@ -484,6 +494,8 @@ def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
               значение сдвигает окно позже, отрицательное — раньше.
     noise_kind / snr_db / noise_seed — аддитивный шум на микрофонах:
               независимый процесс в каждом канале (см. noise.py).
+    denoise — prepare.DenoiseSettings: необязательное шумоподавление
+              (acoustic_preprocess). Применяется ко ВСЕЙ записи до нарезки.
     """
     pos = core.mic_positions(L, m)
     m = pos.shape[0]
@@ -492,8 +504,10 @@ def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
 
     # Честное общее время: сигнал добивается тишиной справа на max(τ), как в
     # app.refresh(), поэтому каналы выровнены по моменту излучения.
-    channels, noise_info = build_channels(samples, sr, taus, noise_kind, snr_db,
-                                          noise_seed)
+    prep = prepare_mod.prepare_channels(
+        samples, sr, taus, noise_kind, snr_db, noise_seed, denoise=denoise)
+    channels = prep.channels
+    noise_info = prep.noise_info
 
     # 2. Эталон
     true_pairs = core.pair_delays(taus)                 # с, τ_i − τ_j
@@ -546,6 +560,7 @@ def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
         "max_tau": float(taus.max()), "pairs": results,
         "frame": frame,
         "noise": noise_info,
+        "denoise": prep.denoise_info,
         "spec_freqs": spec_f, "spec_times": spec_t, "spec_db": spec_db,
     }
 
@@ -650,7 +665,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-m", "--mics", type=int, default=4,
                     help="число микрофонов (M1 в центре, остальные по "
                          "окружности; по умолчанию 4)")
+    ap.add_argument("--noise", default="none",
+                    help="модель шума на микрофонах: none, white, pink, "
+                         "band, hum, wind (по умолчанию none)")
+    ap.add_argument("--snr", type=float, default=20.0,
+                    help="целевой SNR шума, дБ (по умолчанию 20)")
+    ap.add_argument("--denoise", default="off",
+                    choices=[k for k, _ in prepare_mod.DENOISE_MODES],
+                    help="режим шумоподавления (по умолчанию off)")
+    ap.add_argument("--low-hz", type=float,
+                    default=prepare_mod.DEFAULT_LOW_HZ,
+                    help="нижняя граница полосы фильтра, Гц")
+    ap.add_argument("--high-hz", type=float,
+                    default=prepare_mod.DEFAULT_HIGH_HZ,
+                    help="верхняя граница полосы фильтра, Гц")
     args = ap.parse_args(argv)
+
+    denoise = prepare_mod.DenoiseSettings(
+        mode=args.denoise, low_hz=args.low_hz, high_hz=args.high_hz)
 
     samples, sr = core.load_wav(args.wav)
     print(f"WAV: {args.wav}")
@@ -668,9 +700,18 @@ def main(argv: list[str] | None = None) -> int:
     print("  времена прихода, мс:", np.array2string(taus * 1e3, precision=4))
     print(f"  τ в отсчётах: {np.array2string(taus * sr, precision=2)}")
     print(f"  окно прихода волны: {(taus.max()-taus.min())*sr:.1f} отсчётов")
+    print(f"  шум: {args.noise}, SNR {args.snr:g} дБ; "
+          f"шумоподавление: {args.denoise}")
 
     res = analyze_frame(samples, sr, args.sx, args.sy, args.L, args.c, args.n,
-                        m=mics)
+                        m=mics, noise_kind=args.noise, snr_db=args.snr,
+                        denoise=denoise)
+    dn = res.get("denoise") or {}
+    if dn.get("reason"):
+        print(f"  шумоподавление: {dn['reason']}")
+    elif dn.get("applied"):
+        print(f"  шумоподавление применено: {dn.get('band')}, "
+              f"изменение RMS {dn.get('gain_db', 0.0):+.2f} дБ")
     print(f"\nФрагмент: start = {res['start']}, n = {res['n']}, "
           f"nfft = {res['nfft']} (>= 2n-1 = {2*res['n']-1})")
 
@@ -689,7 +730,9 @@ def main(argv: list[str] | None = None) -> int:
     print("\nПроверки:")
 
     # антисимметрия — пересчитываем кадры так же, как в analyze_frame
-    channels, _ = build_channels(samples, sr, taus)
+    # (тот же prepare_channels: иначе проверка шла бы по другому сигналу)
+    prep = prepare_mod.prepare_channels(samples, sr, taus, denoise=denoise)
+    channels = prep.channels
     start = res["start"]
     frame = [np.asarray(ch[start:start + res["n"]], dtype=float) for ch in channels]
     flip = _run_sign_flip(frame, res["pairs"], sr)

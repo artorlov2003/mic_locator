@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from micarray_sim import app as app_mod  # noqa: E402
 from micarray_sim import core  # noqa: E402
+from micarray_sim import prepare  # noqa: E402
 
 
 def main() -> int:
@@ -65,12 +66,43 @@ def main() -> int:
               f"сектор ±{sol['half_width_deg']:.2f}°, ok={sol['ok']}")
     print(f"истинный азимут:   {win._true_bearing():.2f}°")
 
+    # --- Шумоподавление: панель должна переключаться на каждом M ---
+    # Это ВТОРАЯ независимая ось: фильтр обязан работать при любом числе
+    # микрофонов, а не только при 4 по умолчанию.
+    print("\nрежимы шумоподавления (при M = 4):")
+    bad_den = []
+    win.slider_mics.setValue(4)
+    qapp.processEvents()
+    if not prepare.AC_PREPROCESS_AVAILABLE:
+        print("  пакет acoustic_preprocess недоступен — пропускаем")
+    else:
+        for idx, (key, label) in enumerate(prepare.DENOISE_MODES):
+            try:
+                win.cmb_denoise.setCurrentIndex(idx)
+                qapp.processEvents()
+                info = getattr(win, "denoise_info", None) or {}
+                got_mode = win.denoise_mode()
+                ok = (got_mode == key)
+                if key != "off" and not info.get("applied"):
+                    ok = False
+                status = "OK" if ok else "РАСХОЖДЕНИЕ"
+                if not ok:
+                    bad_den.append(
+                        (key, f"режим={got_mode}, applied={info.get('applied')}, "
+                              f"reason={info.get('reason')}"))
+                print(f"  {label:<26} applied={str(info.get('applied')):<5} "
+                      f"{info.get('band') or info.get('reason') or '':<14} {status}")
+            except Exception as e:
+                bad_den.append((key, f"{type(e).__name__}: {e}"))
+                print(f"  {label:<26} ОШИБКА {type(e).__name__}: {e}")
+        bad.extend(bad_den)
+
     win.close()
     print()
     if bad:
         print("ПРОВАЛЕНО:")
         for m, msg in bad:
-            print(f"  M={m}: {msg}")
+            print(f"  {m}: {msg}")
         return 1
     print("GUI: все M от 1 до "
           f"{app_mod.MAX_MICS} отработали без ошибок.")
