@@ -10,7 +10,7 @@
   7. reindex_lags()       — «отрицательные лаги, ноль, положительные»
   8. find_peak()          — максимум только внутри физического предела
   9. parabolic_refine()  — уточнение по трём точкам
- 10. analyze_frame()      — все 6 пар одним циклом
+ 10. analyze_frame()      — все пары одним циклом
  11. check_sign_flip(), check_transitivity() — проверки
 
 Соглашение о знаке (как в теории, 4.2 и 3.8):
@@ -210,7 +210,7 @@ def parabolic_refine(lags: np.ndarray, values: np.ndarray, k: int,
 def estimate_pair(xi: np.ndarray, xj: np.ndarray, sr: int, max_lag: int,
                   nfft: int | None = None, eps: float = EPS,
                   keep_steps: bool = False) -> dict:
-    """Оценка задержки одной пары. Один вызов — все 6 пар идут циклом.
+    """Оценка задержки одной пары. Один вызов — все пары идут циклом.
 
     keep_steps=True дополнительно возвращает промежуточные величины
     (спектры каналов, кросс-спектр, веса PHAT), чтобы их можно было
@@ -358,7 +358,8 @@ def analyze_multiframe(samples: np.ndarray, sr: int, sx: float, sy: float,
                        L: float, c: float, n: int, n_frames: int = 5,
                        hop: int | None = None, eps: float = EPS,
                        start_offset: int = 0, noise_kind: str = "none",
-                       snr_db: float = 20.0, noise_seed: int = 0) -> dict:
+                       snr_db: float = 20.0, noise_seed: int = 0,
+                       m: int = 4) -> dict:
     """Анализ по нескольким перекрывающимся кадрам.
 
     Зачем это нужно. Одиночный кадр не позволяет оценить, насколько
@@ -378,9 +379,9 @@ def analyze_multiframe(samples: np.ndarray, sr: int, sx: float, sy: float,
     (модуль noise). "none" выключает его; seed фиксирует реализацию, чтобы
     сравнение параметров шло на одном и том же шуме.
     """
-    pos = core.mic_positions(L)
+    pos = core.mic_positions(L, m)
     m = pos.shape[0]
-    taus = core.arrival_times(core.distances(sx, sy, L), c)
+    taus = core.arrival_times(core.distances(sx, sy, L, m), c)
     max_tau = float(taus.max())
     channels, noise_info = build_channels(samples, sr, taus, noise_kind, snr_db,
                                           noise_seed)
@@ -425,6 +426,7 @@ def analyze_multiframe(samples: np.ndarray, sr: int, sx: float, sy: float,
             lags_per_frame[(i, j)].append(est["lag_fine"])
 
     # --- 3. Сводка по парам: медиана и разброс ---
+    labels = core.mic_labels(m)
     pair_stats = []
     for idx, (i, j) in enumerate(pair_list):
         vals = np.asarray(lags_per_frame[(i, j)], dtype=float)
@@ -435,7 +437,7 @@ def analyze_multiframe(samples: np.ndarray, sr: int, sx: float, sy: float,
         # здесь не делаем — оставляем простую медиану, она устойчивее.
         pair_stats.append({
             "pair": (i, j),
-            "label": f"{core.mic_labels()[i]}-{core.mic_labels()[j]}",
+            "label": f"{labels[i]}-{labels[j]}",
             "lag_median": med,
             "lag_spread": spread,
             "lag_true": float(true_pairs[idx] * sr),
@@ -467,12 +469,15 @@ def analyze_multiframe(samples: np.ndarray, sr: int, sx: float, sy: float,
 def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
                   L: float, c: float, n: int, eps: float = EPS,
                   start_offset: int = 0, noise_kind: str = "none",
-                  snr_db: float = 20.0, noise_seed: int = 0) -> dict:
-    """Полный анализ одного фрагмента: эталон, 6 пар, проверки.
+                  snr_db: float = 20.0, noise_seed: int = 0,
+                  m: int = 4) -> dict:
+    """Полный анализ одного фрагмента: эталон, все пары, проверки.
 
     samples — моно-сигнал-источник (то, что подаётся в shift_signal).
-    n       — длина фрагмента в отсчётах; все 4 канала режутся по одним
+    n       — длина фрагмента в отсчётах; все m каналов режутся по одним
               и тем же границам.
+    m       — число микрофонов круговой решётки (M1 в центре, остальные
+              по окружности диаметра L).
     start_offset — дополнительный сдвиг точки отсчёта, в отсчётах.
               По умолчанию 0: окно начинается с прихода волны на самый
               ближний микрофон (start = floor(min τ · sr)). Положительное
@@ -480,8 +485,9 @@ def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
     noise_kind / snr_db / noise_seed — аддитивный шум на микрофонах:
               независимый процесс в каждом канале (см. noise.py).
     """
-    pos = core.mic_positions(L)
-    dists = core.distances(sx, sy, L)
+    pos = core.mic_positions(L, m)
+    m = pos.shape[0]
+    dists = core.distances(sx, sy, L, m)
     taus = core.arrival_times(dists, c)
 
     # Честное общее время: сигнал добивается тишиной справа на max(τ), как в
@@ -513,7 +519,8 @@ def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
 
     nfft = nfft_for(n_eff)
 
-    # 10. Все 6 пар одним циклом
+    # 10. Все пары одним циклом
+    labels = core.mic_labels(m)
     results = []
     for (i, j), tau_true, lag_true, ml in zip(
             core.pairs(len(taus)), true_pairs, true_lags, max_lags):
@@ -521,7 +528,7 @@ def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
                             keep_steps=True)
         est.update({
             "pair": (i, j),
-            "label": f"{core.mic_labels()[i]}-{core.mic_labels()[j]}",
+            "label": f"{labels[i]}-{labels[j]}",
             "tau_true": float(tau_true),
             "lag_true": float(lag_true),
             "frame_i": frame[i],
@@ -580,6 +587,7 @@ def check_transitivity(pairs_result: list[dict], m: int = 4,
     for r in pairs_result:
         i, j = r["pair"]
         lag_of[(i, j)] = r["lag_fine"]
+    labels = core.mic_labels(m)
     out = []
     for i in range(m):
         for j in range(i + 1, m):
@@ -587,8 +595,7 @@ def check_transitivity(pairs_result: list[dict], m: int = 4,
                 lhs = lag_of[(i, k)]
                 rhs = lag_of[(i, j)] + lag_of[(j, k)]
                 out.append({
-                    "triple": f"{core.mic_labels()[i]}-{core.mic_labels()[j]}"
-                              f"-{core.mic_labels()[k]}",
+                    "triple": f"{labels[i]}-{labels[j]}-{labels[k]}",
                     "lhs": lhs, "rhs": rhs, "diff": lhs - rhs,
                     "ok": abs(lhs - rhs) <= tol_lag,
                 })
@@ -637,8 +644,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="длина фрагмента в отсчётах (по умолчанию 4096)")
     ap.add_argument("sx", nargs="?", type=float, default=-2.0)
     ap.add_argument("sy", nargs="?", type=float, default=1.5)
-    ap.add_argument("L", nargs="?", type=float, default=2.0)
+    ap.add_argument("L", nargs="?", type=float, default=2.0,
+                    help="диаметр окружности решётки, м")
     ap.add_argument("c", nargs="?", type=float, default=core.SPEED_OF_SOUND)
+    ap.add_argument("-m", "--mics", type=int, default=4,
+                    help="число микрофонов (M1 в центре, остальные по "
+                         "окружности; по умолчанию 4)")
     args = ap.parse_args(argv)
 
     samples, sr = core.load_wav(args.wav)
@@ -646,21 +657,24 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  sr = {sr} Гц, отсчётов = {len(samples)}, "
           f"длительность = {len(samples)/sr:.3f} с")
 
-    pos = core.mic_positions(args.L)
-    dists = core.distances(args.sx, args.sy, args.L)
+    mics = int(args.mics)
+    pos = core.mic_positions(args.L, mics)
+    dists = core.distances(args.sx, args.sy, args.L, mics)
     taus = core.arrival_times(dists, args.c)
-    print(f"\nИсточник ({args.sx}, {args.sy}), L = {args.L} м, c = {args.c} м/с")
+    print(f"\nИсточник ({args.sx}, {args.sy}), D = {args.L} м, "
+          f"m = {mics}, c = {args.c} м/с")
     print("  микрофоны:", np.array2string(pos, precision=3))
     print("  расстояния, м:", np.array2string(dists, precision=4))
     print("  времена прихода, мс:", np.array2string(taus * 1e3, precision=4))
     print(f"  τ в отсчётах: {np.array2string(taus * sr, precision=2)}")
     print(f"  окно прихода волны: {(taus.max()-taus.min())*sr:.1f} отсчётов")
 
-    res = analyze_frame(samples, sr, args.sx, args.sy, args.L, args.c, args.n)
+    res = analyze_frame(samples, sr, args.sx, args.sy, args.L, args.c, args.n,
+                        m=mics)
     print(f"\nФрагмент: start = {res['start']}, n = {res['n']}, "
           f"nfft = {res['nfft']} (>= 2n-1 = {2*res['n']-1})")
 
-    # Таблица 6 пар: истина / предел / найдено
+    # Таблица всех пар: истина / предел / найдено
     print("\n" + "=" * 78)
     print(f"{'пара':<8}{'истина,отс':>11}{'предел':>8}"
           f"{'пик,отс':>9}{'дробн.':>9}{'τ,мкс':>10}{'ошибка,отс':>12}{'ошибка,мкс':>12}")
@@ -686,7 +700,7 @@ def main(argv: list[str] | None = None) -> int:
               f"обратное={f['rev']:>8.3f}  сумма={f['sum']:>7.3f}"
               f"{'' if f['ok'] else '   <-- ПЛОХО'}")
 
-    tr = check_transitivity(res["pairs"])
+    tr = check_transitivity(res["pairs"], mics)
     ok_tr = all(t["ok"] for t in tr)
     print(f"  [{'OK ' if ok_tr else 'FAIL'}] транзитивность τ_ik = τ_ij + τ_jk")
     for t in tr:

@@ -12,30 +12,42 @@ except Exception:  # pragma: no cover - scipy обязателен
 SPEED_OF_SOUND = 343.0  # м/с по умолчанию
 
 
-def mic_positions(L: float) -> np.ndarray:
-    """Вершины квадрата микрофонов, центрированы в (0,0): (±L/2, ±L/2).
+def mic_positions(L: float, m: int = 4) -> np.ndarray:
+    """Круговая решётка: центральный микрофон и M−1 по окружности диаметра L.
 
-    Возвращает массив формы (4, 2): [x, y] для M1..M4.
+    Конфигурация (согласована с пользователем):
+      * M1 — в центре, в точке (0, 0);
+      * M2..M_M — равномерно по окружности радиуса L/2 = D/2,
+        первый из них в точке (L/2, 0), далее против часовой стрелки.
+
+    Параметр L — ДИАМЕТР описанной окружности, то есть максимальная база
+    решётки равна L (расстояние от центрального микрофона до любого
+    периферийного). Апертура aperture_effective() при M ≥ 2 даёт ровно L.
+
+    Возвращает массив формы (m, 2): [x, y] для M1..M_m.
     """
-    h = L / 2.0
-    return np.array(
-        [
-            [h, h],   # M1
-            [-h, h],  # M2
-            [-h, -h], # M3
-            [h, -h],  # M4
-        ],
-        dtype=float,
-    )
+    m = int(m)
+    if m < 1:
+        raise ValueError("число микрофонов m должно быть не меньше 1")
+    pos = np.zeros((m, 2), dtype=float)
+    if m == 1:
+        return pos                      # единственный микрофон — в центре
+    r = float(L) / 2.0
+    k = m - 1                           # число микрофонов на окружности
+    ang = 2.0 * np.pi * np.arange(k) / k
+    pos[1:, 0] = r * np.cos(ang)
+    pos[1:, 1] = r * np.sin(ang)
+    return pos
 
 
-def mic_labels() -> list[str]:
-    return ["M1", "M2", "M3", "M4"]
+def mic_labels(m: int = 4) -> list[str]:
+    """Подписи микрофонов: ['M1', ..., 'M_m']."""
+    return [f"M{i + 1}" for i in range(int(m))]
 
 
-def distances(sx: float, sy: float, L: float) -> np.ndarray:
-    """Массив из 4 расстояний от источника (sx, sy) до каждого микрофона."""
-    pos = mic_positions(L)
+def distances(sx: float, sy: float, L: float, m: int = 4) -> np.ndarray:
+    """Массив из m расстояний от источника (sx, sy) до каждого микрофона."""
+    pos = mic_positions(L, m)
     dx = pos[:, 0] - sx
     dy = pos[:, 1] - sy
     return np.hypot(dx, dy)
@@ -60,7 +72,7 @@ def pairs(m: int = 4) -> list[tuple[int, int]]:
 
 def pair_labels(m: int = 4) -> list[str]:
     """Подписи пар в порядке pairs(): ['M1-M2', 'M1-M3', ...]."""
-    lab = mic_labels()
+    lab = mic_labels(m)
     return [f"{lab[i]}-{lab[j]}" for i, j in pairs(m)]
 
 

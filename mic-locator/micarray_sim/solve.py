@@ -221,7 +221,7 @@ def _spectrum_grid(pos, pairs, sr, c, extent, step, use_sensitivity, r_min,
 
 
 def range_resolution(L: float, c: float, sr: int, r: float,
-                     theta_deg: float = 143.13) -> float:
+                     theta_deg: float = 143.13, m: int = 4) -> float:
     """Минимальное изменение дальности ΔR, различимое при данной решётке.
 
     Дальность наблюдается только через КРИВИЗНУ волнового фронта: как
@@ -240,7 +240,9 @@ def range_resolution(L: float, c: float, sr: int, r: float,
     """
     if r <= 0 or L <= 0 or sr <= 0:
         return float("inf")
-    pos = core.mic_positions(L)
+    pos = core.mic_positions(L, m)
+    if pos.shape[0] < 2:
+        return float("inf")
     i, j = 0, 1
     th = np.deg2rad(theta_deg)
     ux, uy = np.cos(th), np.sin(th)
@@ -415,8 +417,8 @@ def confidence(mf: dict, pos: np.ndarray, pairs: list[dict], theta_deg: float,
 
     # Транзитивность по медианам: tau_ik = tau_ij + tau_jk.
     med = {s["label"]: s["lag_median"] for s in stats}
-    labels = core.mic_labels()
     m = pos.shape[0]
+    labels = core.mic_labels(m)
     trans_max = 0.0
     for i in range(m):
         for j in range(i + 1, m):
@@ -587,7 +589,8 @@ def solve(pos: np.ndarray, pairs: list[dict], sr: int, c: float,
     # зависят: R ≤ 25·апертура (для L=2 м это 71 м).
     r_hat = max(float(peak["range"]), 1e-9)
     d_r = range_resolution(ap, c, sr, r_hat,
-                           theta_deg=float(peak["theta_deg"]))
+                           theta_deg=float(peak["theta_deg"]),
+                           m=pos.shape[0])
     in_search = bool(r_hat <= extent)
     range_ok = bool(in_search and np.isfinite(ap) and ap > 0
                     and r_hat <= 25.0 * ap)

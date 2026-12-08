@@ -29,6 +29,29 @@ ACCENTS = ["#4c8bf5", "#ff6b6b", "#58d68d", "#f5c169"]
 SRC_COLOR = "#ffffff"
 CMAP = "plasma"
 
+
+def _palette(m: int) -> list:
+    """Цвета для m каналов/микрофонов.
+
+    Первые четыре берём из ACCENTS — историческая палитра четырёхканальной
+    решётки, чтобы вид не менялся. Дальше (M > 4) добираем цвета из tab20,
+    пропуская слишком тёмные для тёмной темы. Раньше ACCENTS[i] падал с
+    IndexError уже на пятом микрофоне.
+    """
+    m = int(m)
+    if m <= len(ACCENTS):
+        return ACCENTS[:m]
+    extra = [c for c in plt.get_cmap("tab20").colors
+             if 0.35 < float(np.mean(c[:3])) < 0.9]
+    out = list(ACCENTS)
+    k = 0
+    while len(out) < m and extra:
+        out.append(extra[k % len(extra)])
+        k += 1
+    while len(out) < m:                      # страховка на очень большие M
+        out.append(ACCENTS[len(out) % len(ACCENTS)])
+    return out[:m]
+
 PLANE_GRID_N = 260
 PLANE_EXTENT = 34.0
 
@@ -101,11 +124,21 @@ class FigureViews:
         self.ax_corr = ax_corr
         self.extent = extent
 
-        self._build_plane()
-        self._build_signals()
-        self._build_overview()
-        if self.ax_corr is not None:
-            self._build_corr()
+        # Текущее число микрофонов. Художники (artists) для каналов создаются
+        # под него и ПЕРЕсоздаются, только если M изменилось: перерисовка
+        # «на месте» через set_data остаётся быстрой, а смена конфигурации —
+        # редкое событие.
+        self.n_mics = 0
+        self.mic_colors: list = []
+        self.mic_labels: list = []
+        self.sig_lines: list = []
+        self.ov_lines: list = []
+        self._sig_legend = None
+        self._build_plane_static()
+        self._build_signals_axes()
+        self._build_overview_axes()
+        self._build_mics(4)
+        self._build_corr()
         self._connect_events()
 
         # состояние окна времени (мс); sentinel x1<x0 = ещё не задано → весь сигнал
@@ -117,7 +150,80 @@ class FigureViews:
         self._last_L = 0.0    # последняя база решётки (для зума)
 
     # ------------------------------------------------------------ build
-    def _build_plane(self):
+    def _build_mics(self, m: int):
+        """Создать/пересоздать художников для m микрофонов.
+
+        Вызывается при первом построении и при смене числа микрофонов.
+        Всё, что не зависит от M (сетка задержек, источник, результат
+        решателя), создаётся один раз в _build_plane_static.
+        """
+        m = int(m)
+        if m == self.n_mics:
+            return
+        self._teardown_mics()
+        self.n_mics = m
+        self.mic_colors = _palette(m)
+
+        ax = self.ax_plane
+        if self.n_mics == 0:
+            self.mic_scatter = ax.scatter([], [], s=150, edgecolors="white",
+                                          linewidths=1.2, zorder=6)
+            self.mic_labels = []
+            self.sig_lines = []
+            self.ov_lines = []
+            return
+
+        self.mic_scatter = ax.scatter(np.zeros(m), np.zeros(m), s=150,
+                                      c=self.mic_colors, edgecolors="white",
+                                      linewidths=1.2, zorder=6)
+        # Линии «источник → микрофон» и подписи задержек убраны намеренно:
+        # при нескольких микрофонах это 2M пересекающихся подписей поверх
+        # источника, из-за которых сам источник и сектор не читались.
+        # Числа задержек доступны в таблице боковой панели.
+        self.mic_labels = [
+            ax.text(0, 0, lab, color=self.mic_colors[i], fontsize=9,
+                    weight="bold", zorder=7, clip_on=True)
+            for i, lab in enumerate(core.mic_labels(m))
+        ]
+
+        # Дорожки сигналов: столько же, сколько каналов.
+        axs = self.ax_signals
+        self.sig_lines = [axs.plot([], [], lw=1.1, color=c)[0]
+                          for c in self.mic_colors]
+        self._sig_legend = axs.legend(self.sig_lines, core.mic_labels(m),
+                                      loc="upper right",
+                                      framealpha=0.3, facecolor=BG,
+                                      edgecolor=GRID, labelcolor=FG, fontsize=8)
+        self._sync_channel_ylim()
+
+        axo = self.ax_overview
+        self.ov_lines = [axo.plot([], [], lw=0.9, color=c,
+                                  alpha=OVERVIEW_ALPHA)[0]
+                         for c in self.mic_colors]
+        self._redraw_window_band()
+
+    def _teardown_mics(self):
+        """Убрать художников каналов перед пересозданием (смена M)."""
+        for name in ("mic_scatter",):
+            art = getattr(self, name, None)
+            if art is not None:
+                art.remove()
+        for lab in getattr(self, "mic_labels", []) or []:
+            lab.remove()
+        for line in getattr(self, "sig_lines", []) or []:
+            line.remove()
+        for line in getattr(self, "ov_lines", []) or []:
+            line.remove()
+        # Легенда панели сигналов: при пересоздании линий остаётся старая.
+        if getattr(self, "_sig_legend", None) is not None:
+            try:
+                self._sig_legend.remove()
+            except Exception:
+                pass
+            self._sig_legend = None
+
+    def _build_plane_static(self):
+        """Художники плоскости, не зависящие от числа микрофонов."""
         ax = self.ax_plane
         e = self.extent
         n = PLANE_GRID_N
@@ -128,18 +234,6 @@ class FigureViews:
         Z = np.zeros_like(X[:-1, :-1], dtype=float)
         self.delay_image = ax.pcolormesh(X, Y, Z, cmap=CMAP, shading="auto", alpha=0.55)
 
-        self.mic_scatter = ax.scatter(np.zeros(4), np.zeros(4), s=150,
-                                      c=ACCENTS[:4], edgecolors="white",
-                                      linewidths=1.2, zorder=6)
-        self.mic_labels = [
-            ax.text(0, 0, m, color=ACCENTS[i], fontsize=9, weight="bold",
-                    zorder=7, clip_on=True)
-            for i, m in enumerate(core.mic_labels())
-        ]
-        # Линии «источник → микрофон» и подписи задержек убраны намеренно:
-        # при четырёх микрофонах это восемь пересекающихся подписей поверх
-        # источника, из-за которых сам источник и сектор не читались.
-        # Числа задержек доступны в таблице боковой панели.
         self.src_scatter = ax.scatter([], [], s=250, c=SRC_COLOR, marker="*",
                                       edgecolors="black", linewidths=0.6, zorder=6)
         self.src_label = ax.text(0, 0, "", color=SRC_COLOR, fontsize=9,
@@ -178,16 +272,13 @@ class FigureViews:
         # cbar.ax.tick_params(colors=FG)
         # cbar.outline.set_visible(False)
 
-    def _build_signals(self):
+    def _build_signals_axes(self):
+        """Оси панели сигналов — без линий каналов (их создаёт _build_mics)."""
         ax = self.ax_signals
-        self.sig_lines = [ax.plot([], [], lw=1.1, color=c)[0] for c in ACCENTS]
         self.t0_line = ax.axvline(0.0, color=FG, lw=1.0, ls=":", alpha=0.7)
         ax.set_xlabel("время, мс")
         ax.set_ylabel("амплитуда (канал с оффсетом)")
         ax.set_title("Сигналы микрофонов")
-        ax.legend(self.sig_lines, core.mic_labels(), loc="upper right",
-                  framealpha=0.3, facecolor=BG, edgecolor=GRID, labelcolor=FG,
-                  fontsize=8)
 
     def _build_corr(self):
         """Панель корреляционной функции GCC-PHAT для выбранной пары."""
@@ -273,10 +364,9 @@ class FigureViews:
         )
         self.canvas.draw_idle()
 
-    def _build_overview(self):
+    def _build_overview_axes(self):
+        """Оси обзорной полосы — без линий каналов (их создаёт _build_mics)."""
         ax = self.ax_overview
-        self.ov_lines = [ax.plot([], [], lw=0.9, color=c, alpha=OVERVIEW_ALPHA)[0]
-                         for c in ACCENTS]
         # окно: полупрозрачная заливка + яркие края
         ymin, ymax = self._channel_ylim()
         self.win_rect = Rectangle((0, ymin), 1, ymax - ymin,
@@ -309,9 +399,29 @@ class FigureViews:
         self.canvas.draw_idle()
 
     # --------------------------------------------------------- helpers
-    @staticmethod
-    def _channel_ylim():
-        return -0.7, CH_OFFSET * 3 + 0.7
+    def _channel_ylim(self):
+        """Границы по вертикали для дорожек каналов: по числу каналов.
+
+        Раньше было жёстко CH_OFFSET * 3 (четыре дорожки). Теперь — от
+        фактического M, иначе при M > 4 верхние дорожки уходили за кадр.
+        """
+        k = max(int(self.n_mics), 1)
+        return -0.7, CH_OFFSET * (k - 1) + 0.7
+
+    def _sync_channel_ylim(self):
+        ymin, ymax = self._channel_ylim()
+        self.ax_signals.set_ylim(ymin, ymax)
+        self.ax_overview.set_ylim(ymin, ymax)
+
+    def _redraw_window_band(self):
+        """Пересоздать прямоугольник окна под новые границы каналов."""
+        ymin, ymax = self._channel_ylim()
+        try:
+            self.win_rect.set_bounds((self.win_x0, ymin,
+                                      max(self.win_x1 - self.win_x0, 1e-6),
+                                      ymax - ymin))
+        except AttributeError:
+            pass
 
     # -------------------------------------------------------- events
     def _connect_events(self):
@@ -616,9 +726,12 @@ class FigureViews:
         span = max(span, 0.5 * need)
         # Микрофоны обязаны остаться в кадре: без них теряется ориентация,
         # а их подписи выносятся наружу от центра решётки и при слишком
-        # тесном окне упирались в рамку. Учитываем апертуру с запасом.
+        # тесном окне упирались в рамку. Учитываем апертуру конфигурации:
+        # для круговой решётки крайняя точка лежит на радиусе D/2, а не на
+        # диагонали квадрата, поэтому множитель берётся от фактического
+        # размаха координат, а не от √2·L.
         if L > 0:
-            span = max(span, 1.45 * L * float(np.sqrt(2.0)))
+            span = max(span, 0.75 * L + 0.35 * L)
         self.ax_plane.set_xlim(cx - span, cx + span)
         self.ax_plane.set_ylim(cy - span, cy + span)
         self._zoomed = True
@@ -697,8 +810,12 @@ class FigureViews:
 
     def _update_plane(self, p):
         sx, sy, L = p["sx"], p["sy"], p["L"]
+        m = int(p.get("m", 4))
         self._last_L = float(L)
-        mics = core.mic_positions(L)
+        # Смена числа микрофонов → пересоздать художников каналов.
+        if m != self.n_mics:
+            self._build_mics(m)
+        mics = core.mic_positions(L, m)
 
         X, Y = self.grid
         Z = np.hypot(X[:-1, :-1] - sx, Y[:-1, :-1] - sy) / p["c"] * 1000.0
@@ -708,14 +825,19 @@ class FigureViews:
         for i, (mx, my) in enumerate(mics):
             # Подписи микрофонов выносятся наружу от центра решётки: раньше
             # они стояли точно на маркерах, перекрывая их и друг друга, а
-            # M2/M4 ещё и ложились на вектор сектора.
+            # периферийные ещё и ложились на вектор сектора.
+            #
+            # Центральный микрофон (M1 в круговой решётке) лежит ровно в
+            # начале координат, поэтому «наружу» для него не определено:
+            # раньше он попадал в ветку else и его подпись садилась точно на
+            # маркер. Уводим её влево-вниз по диагонали.
             nrm = float(np.hypot(mx, my))
+            k = 0.22 * max(L, 1e-6)
             if nrm > 1e-9:
-                k = 0.22 * max(L, 1e-6)
                 self.mic_labels[i].set_position((mx + k * mx / nrm,
                                                  my + k * my / nrm))
             else:
-                self.mic_labels[i].set_position((mx, my))
+                self.mic_labels[i].set_position((-0.55 * k, -0.55 * k))
 
         self.src_scatter.set_offsets([(sx, sy)])
         # Подпись источника поднимаем над звездой: иначе она закрывает её,

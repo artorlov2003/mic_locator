@@ -27,6 +27,7 @@ from . import core, gcc, solve, visualize, noise
 
 DEFAULT_C = core.SPEED_OF_SOUND
 DEFAULT_L = 2.0
+DEFAULT_M = 4
 DEFAULT_SX = -2.0
 DEFAULT_SY = 1.5
 DEFAULT_N = 4096
@@ -38,6 +39,12 @@ TEST_SR = 44100
 # высоту по содержимому и не «прыгала» при перерисовке.
 ROW_H = 26
 LABEL_W = 84
+
+# Верхняя граница числа микрофонов. Ограничение не физическое, а защитное:
+# число пар растёт как M(M−1)/2 (при M=10 это 45 пар), и каждый пересчёт
+# становится заметно тяжелее — оцениватель и построение каналов линейны по
+# числу пар, а решатель — ещё и по узлам сетки.
+MAX_MICS = 10
 
 
 class FlexibleDoubleValidator(QDoubleValidator):
@@ -244,11 +251,30 @@ class MainWindow(QMainWindow):
         # можно ввести любую базу и любые координаты источника.
         self.row_sx = NumberField("sx, м", DEFAULT_SX, 3)
         self.row_sy = NumberField("sy, м", DEFAULT_SY, 3)
-        self.row_L = NumberField("L, м", DEFAULT_L, 3, minimum=1e-4)
+        # L — ДИАМЕТР окружности, на которой стоят микрофоны M2..M_m;
+        # M1 всегда в центре. Это и есть «размер решётки».
+        self.row_L = NumberField("диаметр, м", DEFAULT_L, 3, minimum=1e-4)
         self.row_c = NumberField("c, м/с", DEFAULT_C, 2, minimum=1e-3)
 
+        # Число микрофонов — целое от 1 до MAX_MICS. Слайдер здесь удобнее
+        # поля: значение всегда целое и малое, а перетаскивание сразу
+        # показывает, как меняется число пар и картинка.
+        h_mics = QHBoxLayout()
+        self.lbl_mics_name = QLabel("микрофонов")
+        self.lbl_mics_name.setFixedWidth(LABEL_W)
+        self.slider_mics = QSlider(Qt.Horizontal)
+        self.slider_mics.setRange(1, MAX_MICS)
+        self.slider_mics.setValue(DEFAULT_M)
+        self.lbl_mics = QLabel()
+        self.lbl_mics.setFixedWidth(72)
+        h_mics.addWidget(self.lbl_mics_name)
+        h_mics.addWidget(self.slider_mics, 1)
+        h_mics.addWidget(self.lbl_mics)
+        self._sync_mics_label()
+
         lay.addLayout(self._group("Источник", [self.row_sx, self.row_sy]))
-        lay.addLayout(self._group("Геометрия", [self.row_L]))
+        lay.addLayout(self._group("Геометрия",
+                                  [self.row_L, self._wrap(h_mics)]))
         lay.addLayout(self._group("Среда", [self.row_c]))
 
         # ---- Шум на микрофонах ----
@@ -331,7 +357,7 @@ class MainWindow(QMainWindow):
         h_pair = QHBoxLayout()
         h_pair.addWidget(QLabel("пара"))
         self.cmb_pair = QComboBox()
-        self.cmb_pair.addItems(core.pair_labels())
+        self.cmb_pair.addItems(core.pair_labels(DEFAULT_M))
         h_pair.addWidget(self.cmb_pair, 1)
         vp.addLayout(h_pair)
 
@@ -437,11 +463,20 @@ class MainWindow(QMainWindow):
         outer.addWidget(g)
         return outer
 
+    @staticmethod
+    def _wrap(layout: QHBoxLayout) -> QWidget:
+        """Обернуть готовый QHBoxLayout в виджет — _group принимает виджеты."""
+        w = QWidget()
+        w.setLayout(layout)
+        layout.setContentsMargins(0, 0, 0, 0)
+        return w
+
     def _connect_ui(self):
         self.row_sx.valueChanged.connect(lambda _: self.refresh())
         self.row_sy.valueChanged.connect(lambda _: self.refresh())
         self.row_L.valueChanged.connect(lambda _: self.refresh())
         self.row_c.valueChanged.connect(lambda _: self.refresh())
+        self.slider_mics.valueChanged.connect(self._on_mics_changed)
         self.slider_n.valueChanged.connect(self._on_n_changed)
         self.slider_start.valueChanged.connect(self._on_start_changed)
         self.cmb_pair.currentIndexChanged.connect(lambda _: self._update_corr())
@@ -515,6 +550,40 @@ class MainWindow(QMainWindow):
     def _sync_n_label(self):
         self.lbl_n.setText(str(self.slider_n.value()))
 
+    # ------------------------------------------------------- число микрофонов
+    def mic_count(self) -> int:
+        """Текущее число микрофонов."""
+        return int(self.slider_mics.value())
+
+    def _sync_mics_label(self):
+        """Подпись у ползунка: число микрофонов и следующее из него число пар."""
+        m = self.mic_count()
+        n_pairs = len(core.pairs(m))
+        self.lbl_mics.setText(f"{m}  ({n_pairs} пар)")
+
+    def _on_mics_changed(self, _v=None):
+        """Смена числа микрофонов: перестроить список пар и пересчитать.
+
+        Список пар пересобирается обязательно: cmb_pair адресуется ИНДЕКСОМ,
+        и без пересборки выбранная пара указывала бы на другую пару (или
+        вышла бы за границы списка при уменьшении M).
+        """
+        self._sync_mics_label()
+        self._rebuild_pair_combo()
+        self.refresh()
+
+    def _rebuild_pair_combo(self):
+        """Пересобрать выпадающий список пар под текущее M, сохранив выбор."""
+        m = self.mic_count()
+        want = self.cmb_pair.currentIndex()
+        self.cmb_pair.blockSignals(True)
+        self.cmb_pair.clear()
+        self.cmb_pair.addItems(core.pair_labels(m))
+        n = self.cmb_pair.count()
+        if n:
+            self.cmb_pair.setCurrentIndex(min(max(want, 0), n - 1))
+        self.cmb_pair.blockSignals(False)
+
     def _sync_start_label(self):
         v = self.slider_start.value()
         self.lbl_start.setText(str(v))
@@ -530,7 +599,7 @@ class MainWindow(QMainWindow):
             return
         try:
             dists = core.distances(self.row_sx.value(), self.row_sy.value(),
-                                   self.row_L.value())
+                                   self.row_L.value(), self.mic_count())
             taus = core.arrival_times(dists, self.row_c.value())
             start0 = max(0, int(np.floor(float(taus.min()) * self.sr)))
         except Exception:
@@ -605,8 +674,11 @@ class MainWindow(QMainWindow):
         self.params["sy"] = self.row_sy.value()
         self.params["L"] = self.row_L.value()
         self.params["c"] = self.row_c.value()
+        self.params["m"] = self.mic_count()
 
-        dists = core.distances(self.params["sx"], self.params["sy"], self.params["L"])
+        m = self.params["m"]
+        dists = core.distances(self.params["sx"], self.params["sy"],
+                               self.params["L"], m)
         taus = core.arrival_times(dists, self.params["c"])
         nz = self.noise_params()
         signals, noise_info = gcc.build_channels(
@@ -629,7 +701,7 @@ class MainWindow(QMainWindow):
                     self.slider_n.value(),
                     start_offset=self.slider_start.value(),
                     noise_kind=nz["noise_kind"], snr_db=nz["snr_db"],
-                    noise_seed=nz["noise_seed"],
+                    noise_seed=nz["noise_seed"], m=m,
                 )
             except Exception as e:
                 self.lbl_table.setText(f"GCC-PHAT: {e}")
@@ -650,7 +722,7 @@ class MainWindow(QMainWindow):
                     n_frames=self.slider_frames.value(),
                     start_offset=self.slider_start.value(),
                     noise_kind=nz["noise_kind"], snr_db=nz["snr_db"],
-                    noise_seed=nz["noise_seed"],
+                    noise_seed=nz["noise_seed"], m=m,
                 )
             except Exception:
                 self.multiframe = None
@@ -714,7 +786,11 @@ class MainWindow(QMainWindow):
         if conf:
             lines.append(f"когер. {conf.get('coherence_frac', 0):.2f}   "
                          f"кадров {conf.get('n_frames_used', 0)}")
-        lines.append(f"тон    {sol.get('tone_dominance', 0):.2f}")
+        # tone_dominance = None, когда пар нет вовсе (M = 1): тогда тон
+        # измерить не по чему. Раньше это роняло форматирование строки с
+        # TypeError — на M = 1 панель результата переставала обновляться.
+        tone = sol.get("tone_dominance")
+        lines.append(f"тон    {tone:.2f}" if tone is not None else "тон    —")
         if np.isfinite(sol.get("theta_true_deg", np.nan)):
             d = abs(((sol["theta_deg"] - sol["theta_true_deg"]) + 180.0)
                     % 360.0 - 180.0)
@@ -746,7 +822,11 @@ class MainWindow(QMainWindow):
                 f"{r['label']:<7}{r['lag_true']:>9.2f}{r['max_lag']:>7}"
                 f"{r['lag_fine']:>9.2f}{err:>+7.2f}"
             )
-        tr = gcc.check_transitivity(res["pairs"])
+        # m берём по фактическому числу пар в анализе, а не по текущему
+        # ползунку: между пересборкой каналов и отрисовкой таблицы они могут
+        # разойтись, и тогда тройки (i,k) выходят за пределы набора пар.
+        m_used = int(res["pos"].shape[0])
+        tr = gcc.check_transitivity(res["pairs"], m_used)
         ok_tr = all(t["ok"] for t in tr)
         max_tr = max(abs(t["diff"]) for t in tr) if tr else 0.0
         lines.append("-" * 41)
