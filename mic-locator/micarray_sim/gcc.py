@@ -666,8 +666,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="число микрофонов (M1 в центре, остальные по "
                          "окружности; по умолчанию 4)")
     ap.add_argument("--noise", default="none",
-                    help="модель шума на микрофонах: none, white, pink, "
-                         "band, hum, wind (по умолчанию none)")
+                    choices=[k for k, _ in noise_mod.NOISE_KINDS],
+                    help="модель шума на микрофонах: "
+                         + ", ".join(k for k, _ in noise_mod.NOISE_KINDS)
+                         + " (по умолчанию none); source — реальная запись "
+                           "акустического фона, куски не пересекаются между "
+                           "микрофонами")
     ap.add_argument("--snr", type=float, default=20.0,
                     help="целевой SNR шума, дБ (по умолчанию 20)")
     ap.add_argument("--denoise", default="off",
@@ -706,6 +710,20 @@ def main(argv: list[str] | None = None) -> int:
     res = analyze_frame(samples, sr, args.sx, args.sy, args.L, args.c, args.n,
                         m=mics, noise_kind=args.noise, snr_db=args.snr,
                         denoise=denoise)
+    nz = res.get("noise") or {}
+    if nz.get("reason"):
+        print(f"  шум: {nz['reason']}")
+    elif nz.get("enabled"):
+        print(f"  шум: {nz.get('kind_label')}, σ = {nz.get('sigma', 0.0):.5f}, "
+              f"измеренный SNR {nz.get('snr_db', float('inf')):.2f} дБ")
+        if nz.get("source_file"):
+            print(f"  запись: {nz['source_file']} "
+                  f"({nz.get('source_seconds', 0.0):.2f} с, "
+                  f"{nz.get('source_sr')} Гц), кусок "
+                  f"{nz.get('segment_seconds', 0.0):.2f} с, "
+                  f"повтор ×{nz.get('repeat_ratio', 0.0):.2f}, "
+                  f"непересекающиеся куски: "
+                  f"{'да' if nz.get('exclusive') else 'НЕТ'}")
     dn = res.get("denoise") or {}
     if dn.get("reason"):
         print(f"  шумоподавление: {dn['reason']}")
