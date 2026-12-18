@@ -20,9 +20,11 @@ def mic_positions(L: float, m: int = 4) -> np.ndarray:
       * M2..M_M — равномерно по окружности радиуса L/2 = D/2,
         первый из них в точке (L/2, 0), далее против часовой стрелки.
 
-    Параметр L — ДИАМЕТР описанной окружности, то есть максимальная база
-    решётки равна L (расстояние от центрального микрофона до любого
-    периферийного). Апертура aperture_effective() при M ≥ 2 даёт ровно L.
+    Параметр L — ДИАМЕТР описанной окружности. Максимальная база
+    зависит от числа периферийных датчиков: между центром и краем — L/2,
+    между крайними — не более L. Диаметр L достигается только если есть
+    два диаметрально противоположных периферийных датчика.
+    Для M=2 и M=3 геометрия не обеспечивает уникальный азимут на плоскости.
 
     Возвращает массив формы (m, 2): [x, y] для M1..M_m.
     """
@@ -155,15 +157,24 @@ def load_wav(path: str) -> tuple[np.ndarray, int]:
         sr, data = wavfile.read(path)
         data = np.asarray(data)
 
-        if data.ndim > 1:
-            data = data.mean(axis=1)
-
+        # Масштаб PCM определяется ИСХОДНЫМ целочисленным типом.
+        # Сначала нормализуем, затем сводим стерео к моно: обратный порядок
+        # преобразует int16 в float64 и раньше пропускал нормировку вовсе.
         if np.issubdtype(data.dtype, np.integer):
             info = np.iinfo(data.dtype)
-            data = data.astype(np.float64) / max(10, float(info.max))
+            if info.min == 0:  # WAV PCM 8 бит — беззнаковый, 128 — цифровой ноль.
+                midpoint = (int(info.max) + 1) / 2.0
+                data = (data.astype(np.float64) - midpoint) / midpoint
+            else:
+                scale = float(max(abs(int(info.min)), int(info.max)))
+                data = data.astype(np.float64) / scale
         else:
             data = data.astype(np.float64)
 
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        if not np.all(np.isfinite(data)):
+            raise ValueError("WAV содержит NaN/Inf")
         return data, int(sr)
 
     return _load_wav_stdlib(path)

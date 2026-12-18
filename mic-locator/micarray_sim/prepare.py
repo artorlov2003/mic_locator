@@ -76,8 +76,9 @@ except Exception as _exc:  # pragma: no cover - зависит от окруже
 DENOISE_MODES = [
     ("off", "выключено"),
     ("band", "полосовой фильтр"),
-    ("spec", "спектральное вычитание + винер"),
-    ("all", "все три метода"),
+    ("sub", "спектральное вычитание"),
+    ("wiener", "винеровское взвешивание"),
+    ("all", "все три метода (экспериментально)"),
 ]
 
 DENOISE_LABELS = dict(DENOISE_MODES)
@@ -133,7 +134,7 @@ def _band_key(low_hz: float, high_hz: float) -> str:
 
 
 def _make_noise_reference(m: int, n: int, sr: int, settings: DenoiseSettings,
-                          noise_kind: str) -> np.ndarray:
+                          noise_kind: str, noise_sigma: float) -> np.ndarray:
     """Синтетический многоканальный эталон шума — те же M каналов, без сигнала.
 
     Берётся ТОТ ЖЕ тип шума, что наложен на каналы (иначе вычитался бы шум с
@@ -151,20 +152,25 @@ def _make_noise_reference(m: int, n: int, sr: int, settings: DenoiseSettings,
     from . import noise as noise_mod
 
     n = max(int(n), int(settings.frame_length))
-    m = max(int(m), 2)          # контракт acoustic_preprocess требует M >= 2
+    m = int(m)
     if noise_kind == "none":
         return np.zeros((m, n), dtype=float)
+    if noise_sigma < 0 or not np.isfinite(noise_sigma):
+        raise ValueError("Некорректный масштаб фонового шума")
 
-    arr, _ = noise_mod.add_noise(
-        np.zeros((m, n), dtype=float), sr, noise_kind, snr_target_db=0.0,
+    # Эталон — НЕ та же реализация, что наложена на каналы.
+    # Нормированные шумы make_noise имеют единичный масштаб. Умножаем
+    # на фактическую sigma из noise_info исходного генератора,
+    # а не на единицу (старый код завышал мощность фонового эталона).
+    return (noise_mod.make_noise(
+        n, sr, noise_kind, channels=m,
         seed=int(settings.reference_seed),
-        ref=np.ones((1, n), dtype=float),
-    )
-    return np.asarray(arr, dtype=float)
+    ) * noise_sigma).astype(np.float64, copy=False)
+
 
 
 def _apply_denoise(channels: list, sr: int, settings: DenoiseSettings,
-                   noise_kind: str) -> tuple[list, np.ndarray | None, dict]:
+                   noise_kind: str, noise_info: dict) -> tuple[list, np.ndarray | None, dict]:
     """Применить выбранный режим шумоподавления. Возвращает (каналы, эталон, сводка).
 
     Любая ошибка фильтрации НЕ должна ронять приложение и не должна молча
@@ -177,7 +183,10 @@ def _apply_denoise(channels: list, sr: int, settings: DenoiseSettings,
         "ok": True,
         "applied": False,
         "mode": settings.mode,
-        "mode_label": DENOISE_LABELS.get(settings.mode, settings.mode),
+        "mode_label": DENOISE_LABELS.get(
+            settings.mode,
+            "все три метода (старый ключ spec)" if settings.mode == "spec"
+            else settings.mode),
         "band": _band_key(settings.low_hz, settings.high_hz),
         "reason": None,
         "rms_before": float(np.sqrt(np.mean(matrix ** 2))) if matrix.size else 0.0,
@@ -206,9 +215,14 @@ def _apply_denoise(channels: list, sr: int, settings: DenoiseSettings,
                             f"({n} < {settings.frame_length} отсчётов)"))
         return channels, None, info
 
+    # 'spec' поддержан как совместимый ключ из старой версии: в ней
+    # выполнялись ВСЕ три фильтра, хотя подпись сообщала о двух.
     use_band = settings.mode in ("band", "all", "spec")
-    use_sub = settings.mode in ("spec", "all")
-    use_wien = settings.mode in ("spec", "all")
+    use_sub = settings.mode in ("sub", "all", "spec")
+    use_wien = settings.mode in ("wiener", "all", "spec")
+    if settings.mode not in {"off", "band", "sub", "wiener", "all", "spec"}:
+        info.update(ok=False, reason=f"неизвестный режим: {settings.mode}")
+        return channels, None, info
 
     # Полоса должна быть физически допустимой для данной fs, иначе scipy
     # бросит исключение уже внутри. Проверяем заранее и сообщаем понятно.
@@ -226,8 +240,16 @@ def _apply_denoise(channels: list, sr: int, settings: DenoiseSettings,
         # более чем достаточно.
         k = int(min(n, max(settings.frame_length,
                            round(settings.reference_seconds * sr))))
-        reference = _make_noise_reference(m, k, sr, settings, noise_kind)
+        try:
+            reference = _make_noise_reference(
+                m, k, sr, settings, noise_kind,
+                noise_sigma=float(noise_info.get("sigma", 0.0)))
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            info.update(ok=False, reason=f"нет корректного эталона шума: {exc}")
+            return channels, None, info
         info["reference_used"] = True
+        info["reference_rms"] = float(np.sqrt(np.mean(reference ** 2)))
+        info["noise_sigma"] = float(noise_info.get("sigma", 0.0))
 
     config = FilterChainConfig(
         low_hz=float(settings.low_hz), high_hz=float(settings.high_hz),
@@ -239,9 +261,17 @@ def _apply_denoise(channels: list, sr: int, settings: DenoiseSettings,
         use_wiener=bool(use_wien),
     )
 
-    report = _validate_audio(matrix, sr, clip_level=0.999)
+    # Структурная валидация должна управлять вычислениями, а не только
+    # показывать предупреждение. NaN и некорректные данные не фильтруем.
+    # У синтетических float-каналов амплитуда не ограничена шкалой PCM,
+    # поэтому без явно известного масштаба клиппирование не предполагаем.
+    report = _validate_audio(matrix, sr, clip_level=None)
     if report.warnings:
         info["warnings"] = list(report.warnings)
+    if not report.valid:
+        info.update(ok=False, reason="ошибка входного сигнала: "
+                    + "; ".join(report.errors))
+        return channels, reference, info
 
     try:
         filtered = apply_filter_chain(matrix, reference, sr, config=config)
@@ -257,6 +287,9 @@ def _apply_denoise(channels: list, sr: int, settings: DenoiseSettings,
         return channels, reference, info
 
     info["applied"] = True
+    info["use_bandpass"] = bool(use_band)
+    info["working_band_hz"] = (
+        (float(settings.low_hz), float(settings.high_hz)) if use_band else None)
     info["rms_after"] = float(np.sqrt(np.mean(filtered ** 2))) if filtered.size else 0.0
     if info["rms_before"] > 0:
         info["gain_db"] = float(20.0 * np.log10(
@@ -295,10 +328,24 @@ def prepare_channels(samples: np.ndarray, sr: int, taus: np.ndarray,
                                            "reason": "нет каналов"},
                              noise_reference=None)
 
+    # Проверяем формат независимо от того, включено ли шумоподавление.
+    # Эта проверка не заменяет проверку когерентности, тональности и TDOA.
+    validation = None
+    if AC_PREPROCESS_AVAILABLE:
+        validation = _validate_audio(np.vstack(channels), int(sr), clip_level=None)
+
     filtered, reference, denoise_info = _apply_denoise(
-        channels, int(sr), settings, noise_kind)
+        channels, int(sr), settings, noise_kind, noise_info)
+
+    if validation is not None and not validation.valid:
+        denoise_info["ok"] = False
+        denoise_info["reason"] = ("ошибка валидации: "
+                                 + "; ".join(validation.errors))
+        denoise_info["applied"] = False
+        filtered = channels
 
     return PrepareResult(channels=filtered, noise_info=noise_info,
                          denoise_info=denoise_info,
                          noise_reference=reference,
+                         validation=validation,
                          warnings=list(denoise_info.get("warnings") or []))

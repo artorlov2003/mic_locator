@@ -351,7 +351,8 @@ def confidence(mf: dict, pos: np.ndarray, pairs: list[dict], theta_deg: float,
                sr: int, c: float, r_ref: float | None = None,
                coh_threshold: float = 0.5,
                min_coh_frac: float = 0.15,
-               sens_floor_frac: float = 0.1) -> dict:
+               sens_floor_frac: float = 0.1,
+               far_field: bool = False) -> dict:
     """Уверенность в результате по НЕСКОЛЬКИМ кадрам — обе меры без эталона.
 
     Заменяет неудавшуюся оценку по одному кадру. Две независимые величины:
@@ -392,7 +393,12 @@ def confidence(mf: dict, pos: np.ndarray, pairs: list[dict], theta_deg: float,
     sens_all = []
     for s in stats:
         i, j = s["pair"]
-        sens_all.append(sensitivity_near(pos, i, j, sx, sy, c, sr))
+        # Для плоской волны используем производную ПЛОСКОЙ модели,
+        # иначе оценка разброса угла зависит от условного радиуса.
+        if far_field:
+            sens_all.append(abs(sensitivity(pos, i, j, th, c, sr)))
+        else:
+            sens_all.append(sensitivity_near(pos, i, j, sx, sy, c, sr))
     sens_max = max(sens_all) if sens_all else 0.0
     sens_floor = sens_floor_frac * sens_max
 
@@ -467,34 +473,63 @@ def effective_bandwidth(pair: dict) -> float:
 
 # ================================================ оценка качества (без эталона)
 def tone_dominance(frame: np.ndarray) -> float:
-    """Доля энергии в крупнейшем спектральном пике (признак доминирования тона).
+    """Концентрация энергии в двух сильнейших НЕперекрывающихся линиях.
 
-    Требование п. 3.10 / 6.8: такая проверка должна отбраковывать кадр с
-    единственной гармоникой до попытки оценить задержку. Без эталона.
-
-    Окно Хэнна обязательно: без него утечка от прямоугольного обрезания
-    размазывает энергию и признак перестаёт различать тон и шум.
+    Одна или две синусоиды не позволяют надёжно выбрать задержку
+    при больших базах. Но звук БПЛА часто содержит много гармоник,
+    поэтому порог по одному самому сильному пику давал ложный отказ
+    даже при корректно найденных TDOA. Здесь проверяем ДВЕ линии.
+    Это диагностический признак, а не определитель класса источника.
     """
     x = np.asarray(frame, dtype=float)
     if x.size < 8:
         return 0.0
-    w = np.hanning(x.size)
-    P = np.abs(np.fft.rfft(x * w)) ** 2
-    if P.size < 5 or P.sum() <= 0:
+    spectrum = np.abs(np.fft.rfft(x * np.hanning(x.size))) ** 2
+    total = float(np.sum(spectrum))
+    if spectrum.size < 5 or total <= 0:
         return 0.0
-    k = int(np.argmax(P))
-    lo = max(0, k - 3)
-    hi = min(P.size, k + 4)
-    return float(P[lo:hi].sum() / P.sum())
+    work = spectrum.copy()
+    covered = 0.0
+    for _ in range(2):
+        k = int(np.argmax(work))
+        left, right = max(0, k - 3), min(work.size, k + 4)
+        covered += float(np.sum(work[left:right]))
+        work[left:right] = 0.0
+    return float(min(covered / total, 1.0))
 
 
 # ================================================== решение и статус
+def _unobservable_direction(reason: str, *, far_field: bool,
+                            theta_true_deg: float | None = None) -> dict:
+    """Единый явный отказ при недостаточной геометрии, без фиктивного угла.
+
+    Вычисленная системой истинная позиция источника используется только
+    для экспериментальной сверки и не участвует в этом решении.
+    """
+    nan = float("nan")
+    return {
+        "ok": False, "reason": reason,
+        "theta_deg": nan, "candidate_theta_deg": nan,
+        "x": nan, "y": nan, "range": nan,
+        "range_observable": False, "range_resolution": float("inf"),
+        "in_search_area": False, "search_extent": nan,
+        "half_width_deg": 180.0, "width_deg": 360.0,
+        "width_main_deg": 360.0, "width_conf_deg": 0.0,
+        "theta_true_deg": (nan if theta_true_deg is None
+                           else float(theta_true_deg) % 360.0),
+        "covers_true": None, "mu_min": nan,
+        "tone_dominance": None, "confidence": None,
+        "candidates": [], "spectrum": None, "S_max": nan,
+        "far_field": bool(far_field),
+    }
+
+
 def solve(pos: np.ndarray, pairs: list[dict], sr: int, c: float,
           theta_true_deg: float | None = None, far_field: bool = True,
           extent: float | None = None, step: float | None = None,
           r_min: float | None = None,
           max_sector_deg: float = 60.0, min_mu: float = 3.0,
-          max_tone: float = 0.25,
+          max_tone: float = 0.90,
           multiframe: dict | None = None,
           min_coh_frac: float = 0.15) -> dict:
     """Полное решение: азимут, сектор, качество, статус.
@@ -512,6 +547,34 @@ def solve(pos: np.ndarray, pairs: list[dict], sr: int, c: float,
     именно они дают зависимость сектора от качества данных. Без него сектор
     описывает только разрешение и неоднозначность.
     """
+    # Проверка идентифицируемости предшествует поиску максимума.
+    # Одна пара задаёт только проекцию направления на базу, а две
+    # коллинеарные базы не различают отражённые направления на плоскости.
+    # Любой argmax в таких условиях — выбор по сетке, а не измеренный азимут.
+    pos = np.asarray(pos, dtype=float)
+    if pos.ndim != 2 or pos.shape[1] != 2 or not np.all(np.isfinite(pos)):
+        raise ValueError("Геометрия должна иметь форму (M, 2) и конечные координаты")
+    m = pos.shape[0]
+    if m < 3 or len(pairs) < 2:
+        return _unobservable_direction(
+            f"недостаточно независимых измерений: M={m}, пар={len(pairs)}; "
+            "однозначный азимут не определяется",
+            far_field=far_field, theta_true_deg=theta_true_deg)
+    baselines = []
+    for p in pairs:
+        i, j = p["pair"]
+        if not (0 <= i < m and 0 <= j < m and i != j):
+            raise ValueError(f"Некорректная микрофонная пара: {(i, j)}")
+        baselines.append(pos[i] - pos[j])
+    # Rank 2 — необходимое условие определения двумерного направления.
+    # Для текущей решётки M=3: центр + два диаметральных датчика,
+    # поэтому rank=1; геометрическая неоднозначность остаётся.
+    if np.linalg.matrix_rank(np.asarray(baselines), tol=1e-10) < 2:
+        return _unobservable_direction(
+            "микрофонные базы коллинеарны: направления по разные стороны "
+            "прямой неразличимы",
+            far_field=far_field, theta_true_deg=theta_true_deg)
+
     if far_field:
         return _solve_far(pos, pairs, sr, c, theta_true_deg, step,
                           max_sector_deg, min_mu, max_tone,
@@ -697,7 +760,8 @@ def _solve_far(pos, pairs, sr, c, theta_true_deg, step, max_sector_deg,
     width_conf = 0.0
     if multiframe is not None and multiframe.get("ok"):
         conf = confidence(multiframe, pos, pairs, float(np.rad2deg(theta)),
-                          sr, c, r_ref=None, min_coh_frac=min_coh_frac)
+                          sr, c, r_ref=None, min_coh_frac=min_coh_frac,
+                          far_field=True)
         if conf.get("ok"):
             width_conf = float(conf["sigma_theta_deg"])
 
@@ -736,10 +800,10 @@ def _solve_far(pos, pairs, sr, c, theta_true_deg, step, max_sector_deg,
         # постановки, а не «не измерена».
         "range_observable": False, "range_resolution": float("inf"),
         "half_width_deg": half_w, "width_deg": width,
-        "width_main_deg": width_main, "width_conf_deg": 0.0,
+        "width_main_deg": width_main, "width_conf_deg": width_conf,
         "theta_true_deg": tt, "covers_true": covers,
         "mu_min": mu_min, "tone_dominance": tone,
-        "confidence": None,
+        "confidence": conf,
         "candidates": [], "spectrum": None, "S_max": S_max,
         "far_field": True,
     }

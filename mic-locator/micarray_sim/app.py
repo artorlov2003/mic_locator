@@ -447,13 +447,18 @@ class MainWindow(QMainWindow):
         h_coh.addWidget(self.lbl_coh)
         vs.addLayout(h_coh)
 
-        # Режим зоны убран: задача — направление на далеко летящий аппарат, и
-        # для неё верна только плосковолновая модель (5). Переключатель
-        # «ближняя/дальняя» оставлял возможность выбрать заведомо неверный
-        # режим, поэтому выбор сделан в пользу дальнего по умолчанию.
-        self.lbl_zone = QLabel("дальняя зона (плоская волна) — только азимут")
-        self.lbl_zone.setWordWrap(True)
-        vs.addWidget(self.lbl_zone)
+        # Модель выбирает оператор, а НЕ истинная позиция источника.
+        # В демонстрационной сцене (-2, 1.5) м база сопоставима с дальностью,
+        # поэтому по умолчанию используем точную модель конечной дальности.
+        # Для удалённого источника можно явно включить плоскую волну.
+        hz = QHBoxLayout()
+        hz.addWidget(QLabel("модель"))
+        self.cmb_zone = QComboBox()
+        self.cmb_zone.addItem("ближняя зона (точные расстояния)", False)
+        self.cmb_zone.addItem("дальняя зона (плоская волна)", True)
+        self.cmb_zone.setCurrentIndex(0)
+        hz.addWidget(self.cmb_zone, 1)
+        vs.addLayout(hz)
 
         self.lbl_solution = QLabel("—")
         self.lbl_solution.setFont(QFont("Consolas", 8))
@@ -528,6 +533,7 @@ class MainWindow(QMainWindow):
         self.slider_frames.valueChanged.connect(self._on_solver_changed)
         self.slider_sector.valueChanged.connect(self._on_solver_changed)
         self.slider_coh.valueChanged.connect(self._on_solver_changed)
+        self.cmb_zone.currentIndexChanged.connect(self._on_solver_changed)
         self._sync_solver_labels()
 
         # Шум: тип и SNR меняют каналы, значит влияют и на GCC-PHAT, и на
@@ -846,7 +852,7 @@ class MainWindow(QMainWindow):
                     multiframe=self.multiframe,
                     max_sector_deg=float(self.slider_sector.value()),
                     min_coh_frac=self.slider_coh.value() / 100.0,
-                    far_field=True,
+                    far_field=bool(self.cmb_zone.currentData()),
                 )
             except Exception as e:
                 self.solution = None
@@ -872,8 +878,14 @@ class MainWindow(QMainWindow):
         if sol is None:
             self.lbl_solution.setText("—")
             return
+        if not sol.get("ok", False):
+            # Не выдаём численный максимум за измеренное направление.
+            self.lbl_solution.setText(
+                "СТАТУС: направление не определено\n"
+                + str(sol.get("reason") or "недостоверные данные"))
+            return
         conf = sol.get("confidence") or {}
-        lines = []
+        lines = ["СТАТУС: оценка принята"]
         lines.append(f"азимут {sol['theta_deg']:>8.2f}°")
         # Дальность в плосковолновой модели отсутствует в постановке —
         # её не «не удалось измерить», её там нет вообще. Показываем это

@@ -210,7 +210,8 @@ def parabolic_refine(lags: np.ndarray, values: np.ndarray, k: int,
 # ---------------------------------------------------- одиночная пара
 def estimate_pair(xi: np.ndarray, xj: np.ndarray, sr: int, max_lag: int,
                   nfft: int | None = None, eps: float = EPS,
-                  keep_steps: bool = False) -> dict:
+                  keep_steps: bool = False,
+                  frequency_band: tuple[float, float] | None = None) -> dict:
     """Оценка задержки одной пары. Один вызов — все пары идут циклом.
 
     keep_steps=True дополнительно возвращает промежуточные величины
@@ -227,6 +228,19 @@ def estimate_pair(xi: np.ndarray, xj: np.ndarray, sr: int, max_lag: int,
     Xj = fft(np.pad(xj, (0, nfft - len(xj))))
     G = Xi * np.conj(Xj)
     W = phat(G, eps)
+    frequency_mask = None
+    if frequency_band is not None:
+        f_lo, f_hi = map(float, frequency_band)
+        if not (0 < f_lo < f_hi < sr / 2):
+            raise ValueError("Границы маски GCC-PHAT должны быть внутри (0, fs/2)")
+        freqs_mask = np.fft.fftfreq(nfft, 1.0 / sr)
+        frequency_mask = (np.abs(freqs_mask) >= f_lo) & (np.abs(freqs_mask) <= f_hi)
+        if not np.any(frequency_mask):
+            raise ValueError("Частотная маска GCC-PHAT не содержит ни одного бинa")
+        # PHAT делит спектр на модуль. Одного полосового фильтра мало:
+        # ослабленные внеполосные бины могут получить единичный вес из-за
+        # нормировки. Здесь действительно исключаем их из суммы фаз.
+        W = np.where(frequency_mask, W, 0.0)
     corr = ifft(W)
     lags, values = reindex_lags(corr)
     lag, peak = find_peak(lags, values, max_lag)
@@ -260,6 +274,7 @@ def estimate_pair(xi: np.ndarray, xj: np.ndarray, sr: int, max_lag: int,
             "W": W,                        # после PHAT-нормировки
             "freqs": freqs,
             "nfft": nfft,
+            "frequency_mask": frequency_mask,
         }
     return out
 
@@ -391,8 +406,13 @@ def analyze_multiframe(samples: np.ndarray, sr: int, sx: float, sy: float,
     taus = core.arrival_times(core.distances(sx, sy, L, m), c)
     prep = prepare_mod.prepare_channels(
         samples, sr, taus, noise_kind, snr_db, noise_seed, denoise=denoise)
+    if m >= 2 and prep.validation is not None and not prep.validation.valid:
+        raise ValueError("Входные каналы не прошли валидацию: "
+                         + "; ".join(prep.validation.errors))
     channels = prep.channels
     noise_info = prep.noise_info
+    used_band = (prep.denoise_info.get("working_band_hz")
+                 if prep.denoise_info.get("applied") else None)
 
     true_pairs = core.pair_delays(taus)
     max_lags = np.array([core.max_pair_lag(pos, i, j, c, sr)
@@ -423,14 +443,19 @@ def analyze_multiframe(samples: np.ndarray, sr: int, sx: float, sy: float,
     for (i, j), ml in zip(pair_list, max_lags):
         g2 = coherence(frames_per_ch[i][:n_win], frames_per_ch[j][:n_win], nfft)
         freqs = np.fft.fftfreq(nfft, d=1.0 / sr)
-        coh[(i, j)] = coherence_band(g2, freqs, sr)
+        if used_band is None:
+            coh[(i, j)] = coherence_band(g2, freqs, sr)
+        else:
+            coh[(i, j)] = coherence_band(g2, freqs, sr,
+                                         f_lo=used_band[0], f_hi=used_band[1])
 
     # --- 2. Парные задержки по каждому кадру ---
     lags_per_frame = {p: [] for p in pair_list}
     for q in range(n_win):
         for (i, j), ml in zip(pair_list, max_lags):
             est = estimate_pair(frames_per_ch[i][q], frames_per_ch[j][q],
-                                sr, int(ml), nfft=nfft, eps=eps)
+                                sr, int(ml), nfft=nfft, eps=eps,
+                                frequency_band=used_band)
             lags_per_frame[(i, j)].append(est["lag_fine"])
 
     # --- 3. Сводка по парам: медиана и разброс ---
@@ -506,8 +531,13 @@ def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
     # app.refresh(), поэтому каналы выровнены по моменту излучения.
     prep = prepare_mod.prepare_channels(
         samples, sr, taus, noise_kind, snr_db, noise_seed, denoise=denoise)
+    if m >= 2 and prep.validation is not None and not prep.validation.valid:
+        raise ValueError("Входные каналы не прошли валидацию: "
+                         + "; ".join(prep.validation.errors))
     channels = prep.channels
     noise_info = prep.noise_info
+    used_band = (prep.denoise_info.get("working_band_hz")
+                 if prep.denoise_info.get("applied") else None)
 
     # 2. Эталон
     true_pairs = core.pair_delays(taus)                 # с, τ_i − τ_j
@@ -539,7 +569,7 @@ def analyze_frame(samples: np.ndarray, sr: int, sx: float, sy: float,
     for (i, j), tau_true, lag_true, ml in zip(
             core.pairs(len(taus)), true_pairs, true_lags, max_lags):
         est = estimate_pair(frame[i], frame[j], sr, int(ml), nfft=nfft, eps=eps,
-                            keep_steps=True)
+                            keep_steps=True, frequency_band=used_band)
         est.update({
             "pair": (i, j),
             "label": f"{labels[i]}-{labels[j]}",

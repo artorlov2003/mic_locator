@@ -572,7 +572,9 @@ class FigureViews:
             self.sector_patch.remove()
             self.sector_patch = None
 
-        if solution is None or not np.isfinite(solution.get("theta_deg", np.nan)):
+        # Отклонённая оценка не может отображаться как измеренный луч.
+        if (solution is None or not solution.get("ok", False)
+                or not np.isfinite(solution.get("theta_deg", np.nan))):
             self.est_scatter.set_offsets(np.empty((0, 2)))
             self.est_label.set_text("")
             self.est_arrow.set_position((0, 0))
@@ -583,7 +585,6 @@ class FigureViews:
         th = np.deg2rad(solution["theta_deg"])
         half = np.deg2rad(solution.get("half_width_deg", 0.0))
         ok = bool(solution.get("ok", False))
-        ok = True
 
         # Радиус, до которого тянем вектор и сектор: реальная дальность, но не
         # меньше половины апертуры, иначе вектор вырождается в точку.

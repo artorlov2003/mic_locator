@@ -296,6 +296,17 @@ def _shape_freq(n: int, sr: int, shape: str,
     white = rng.standard_normal(int(n))
     if shape == "white" or n < 4:
         out = white
+    elif shape == "hum":
+        # Амплитуды гармоник задаём в отсчётах, а не как O(1)-добавки
+        # в несмасштабированный ДПФ длины n. Раньше в спектре доминировала
+        # широкополосная компонента и режим «50 Гц» фактически был белым.
+        t = np.arange(int(n), dtype=float) / float(sr)
+        out = 0.08 * white
+        for k in range(1, 6):
+            f = 50.0 * k
+            if f < sr / 2.0:
+                phase = rng.uniform(0.0, 2.0 * np.pi)
+                out += (1.0 / k) * np.sin(2.0 * np.pi * f * t + phase)
     else:
         X = np.fft.rfft(white)
         f = np.fft.rfftfreq(int(n), d=1.0 / float(sr))
@@ -313,17 +324,6 @@ def _shape_freq(n: int, sr: int, shape: str,
             # Ветер — энергия на низах, резкий спад выше ~200 Гц.
             scale = 1.0 / (1.0 + (f / 120.0) ** 2)
             X = X * scale
-        elif shape == "hum":
-            # Сетевой фон: узкие линии на 50 Гц и гармониках плюс немного
-            # широкополосной составляющей (иначе процесс чисто тональный).
-            X = X * 0.05
-            for k in range(1, 6):
-                fk = 50.0 * k
-                if fk >= sr / 2.0:
-                    break
-                idx = int(round(fk * int(n) / float(sr)))
-                if 0 <= idx < X.size:
-                    X[idx] += 0.9 / k
         out = np.fft.irfft(X, n=int(n))
 
     # Нормировка к единичной дисперсии: тогда σ имеет смысл «амплитуды шума»
